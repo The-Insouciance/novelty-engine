@@ -4,6 +4,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -37,10 +38,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "${{ matrix.name }}", path: "hemorook-*.tar.gz" }
   macos:
-    # Paused while GitHub is out of macOS runners; the release does not wait on this job.
-    # To bring it back, restore the line below and add macos back to release.needs.
-    # if: github.event_name != 'pull_request'
-    if: ${{ false }}
+    # Paused while GitHub is out of macOS runners: runs only on a manual dispatch.
+    # The release does not wait on this job; add macos back to release.needs to publish it again.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
