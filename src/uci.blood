@@ -271,6 +271,30 @@ priv fn setoption(ws: Vec<str>, name: str) -> Option<u64> {
     if s == name { .Some(v) } else { .None }
 }
 
+priv fn option_name(ws: Vec<str>) -> str {
+    let s = ""
+    let i: u64 = 2
+    while i < ws.len() && ws[i] != "value" {
+        if !s.is_empty() { s.push(" ") }
+        s.push(ws[i])
+        i += 1
+    }
+    s
+}
+
+priv fn option_text(ws: Vec<str>) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < ws.len() && ws[i] != "value" { i += 1 }
+    if i < ws.len() { i += 1 }
+    while i < ws.len() {
+        if !s.is_empty() { s.push(" ") }
+        s.push(ws[i])
+        i += 1
+    }
+    s
+}
+
 priv fn make_workers(n: u64) -> Vec<Mutex<Worker>> {
     let ws: Vec<Mutex<Worker>> = Vec.new_linear<Mutex<Worker>>()
     for i in 0..n { ws.push_linear(Mutex.new(Worker.new(i))) }
@@ -283,7 +307,7 @@ priv fn drop_workers(move ws: Vec<Mutex<Worker>>) {
 
 priv fn clampu(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { lo } else if x > hi { hi } else { x } }
 
-pub fn uci_loop(move first: Vec<str>) needs { std.sys.Stdio, std.tasks.Tasks, AnalysisClock } {
+pub fn uci_loop(move first: Vec<str>) needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, AnalysisClock } {
     let threads: u64 = 1
     let overhead: u64 = 10
     let e = Env.new(16, 1) catch { BadNet {} => {
@@ -291,6 +315,9 @@ pub fn uci_loop(move first: Vec<str>) needs { std.sys.Stdio, std.tasks.Tasks, An
         return
     } }
     let ws = make_workers(1)
+    let own_book = true
+    let book_depth: u64 = 20
+    let book = Book.embedded(e.tb, std.perf.now_ns())
     let start = parse_fen(e.tb, START_FEN) catch { BadFen {} => Pos.empty() }
     let g = Game { pos: start, keys: [start.key] }
     let inp = Input { buf: std.bytes.Bytes.new(), eof: false }
@@ -317,6 +344,9 @@ pub fn uci_loop(move first: Vec<str>) needs { std.sys.Stdio, std.tasks.Tasks, An
             say("option name Ponder type check default false")
             say("option name Clear Hash type button")
             say("option name DevOff type spin default 0 min 0 max 65535")
+            say("option name OwnBook type check default true")
+            say("option name BookFile type string default")
+            say("option name BookDepth type spin default 20 min 0 max 60")
             if TUNING {
                 for i in 0..KNOBS { say("option name ${KNOB_NAMES[i]} type spin default ${KNOB[i]} min ${KNOB_LOW[i]} max ${KNOB_HIGH[i]}") }
             }
@@ -341,9 +371,20 @@ pub fn uci_loop(move first: Vec<str>) needs { std.sys.Stdio, std.tasks.Tasks, An
                 ws = make_workers(threads)
                 e.nodes = Vec.zeroed_atomic_u64(threads)
             }
+            let oname = option_name(c)
+            let oval = option_text(c)
+            if oname == "OwnBook" { own_book = oval == "true" || oval == "1" }
+            if oname == "BookFile" { book = Book.load(e.tb, oval, std.perf.now_ns()) }
+            if oname == "BookDepth" { book_depth = clampu(std.num.parse_u64(oval) ?? 20, 0, 60) }
         }
         else if cmd == "position" { set_position(e, mut g, c) }
         else if cmd == "go" {
+            if own_book && !has_word(c, "ponder") && !has_word(c, "infinite") {
+                if book.choose_guarded(e.tb, g.pos, own_book, book_depth, g.keys.len() - 1) is .Some(bm) {
+                    say("bestmove ${move_str(bm)}")
+                    continue
+                }
+            }
             let lim = limits(g, c, overhead)
             let bounded = lim.depth != 0 || lim.nodes != 0 || lim.hard != 0
             let hold = has_word(c, "ponder") || has_word(c, "infinite") || !bounded

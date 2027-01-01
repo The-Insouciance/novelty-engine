@@ -1,0 +1,309 @@
+/// Opening book: data, parsing, weighted move choice. All book logic lives here.
+namespace hemorook
+
+pub struct BookMove {
+    pub uci: str
+    pub weight: u64
+}
+
+pub struct BookEntry {
+    pub key: u64
+    pub fen: str
+    pub moves: Vec<BookMove>
+}
+
+pub struct Book {
+    pub entries: Vec<BookEntry>
+    pub rng: u64
+}
+
+pub struct BadBook {
+    pub line: u64
+    pub mv: str
+}
+
+pub const LINE_NAMES: [str; 18] = [
+    "Ruy Lopez",
+    "Italian",
+    "Sicilian Najdorf",
+    "Sicilian Dragon",
+    "French",
+    "Caro-Kann",
+    "Queen's Gambit Declined",
+    "Slav",
+    "London System",
+    "King's Indian",
+    "Nimzo-Indian",
+    "English",
+    "Reti",
+    "Nimzo-Indian with d5",
+    "QGD by 1. d4 e6",
+    "French by 1. d4 e6",
+    "Dutch",
+    "London against Nf6"
+]
+
+pub const DEFAULT_LINES: [str; 18] = [
+    "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 e8g8 c2c3 d7d6",
+    "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 e8g8 f1e1 a7a6",
+    "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1e3 e7e5 d4b3 c8e6",
+    "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 g7g6 c1e3 f8g7 f2f3 e8g8",
+    "e2e4 e7e6 d2d4 d7d5 b1c3 g8f6 e4e5 f6d7 f2f4 c7c5 g1f3 b8c6 c1e3 d8b6",
+    "e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5 e4g3 f5g6 h2h4 h7h6 g1f3 b8d7",
+    "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c1g5 f8e7 e2e3 e8g8 g1f3 h7h6 g5h4 b7b6",
+    "d2d4 d7d5 c2c4 c7c6 g1f3 g8f6 b1c3 d5c4 a2a4 c8f5 e2e3 e7e6 f1c4 f8b4",
+    "d2d4 d7d5 c1f4 g8f6 e2e3 e7e6 g1f3 c7c5 c2c3 b8c6 b1d2 f8d6 f4g3 e8g8",
+    "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5 e1g1 b8c6 d4d5 c6e7",
+    "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4 e2e3 e8g8 f1d3 d7d5 g1f3 c7c5 e1g1 b8c6",
+    "c2c4 e7e5 b1c3 g8f6 g2g3 d7d5 c4d5 f6d5 f1g2 d5b6 g1f3 b8c6 e1g1 f8e7",
+    "g1f3 d7d5 c2c4 e7e6 g2g3 g8f6 f1g2 f8e7 e1g1 e8g8 b2b3 c7c5 c1b2 b8c6",
+    "d2d4 g8f6 c2c4 e7e6 b1c3 d7d5 c1g5 f8e7 e2e3 e8g8 g1f3 h7h6 g5h4 b7b6",
+    "d2d4 e7e6 c2c4 d7d5 b1c3 g8f6 c1g5 f8e7 e2e3 e8g8 g1f3 h7h6 g5h4 b7b6",
+    "d2d4 e7e6 e2e4 d7d5 b1c3 g8f6 e4e5 f6d7 f2f4 c7c5 g1f3 b8c6 c1e3 d8b6",
+    "d2d4 f7f5 g2g3 g8f6 f1g2 e7e6 g1f3 f8e7 e1g1 e8g8 c2c4 c7c6",
+    "d2d4 g8f6 c1f4 d7d5 e2e3 e7e6 g1f3 c7c5 c2c3 b8c6 b1d2 f8d6 f4g3 e8g8"
+]
+
+pub fn Book.empty(seed: u64) -> Book {
+    Book { entries: [], rng: if seed == 0 { 1 } else { seed } }
+}
+
+@overflow(wrap)
+priv fn next_rng(x: u64) -> u64 {
+    let s = x + 0x9E3779B97F4A7C15
+    let z = s
+    let a = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    let b = (a ^ (a >> 27)) * 0x94D049BB133111EB
+    b ^ (b >> 31)
+}
+
+priv fn find_entry(entries: Vec<BookEntry>, key: u64) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn add_move(mut entries: Vec<BookEntry>, p: Pos, uci: str, w: u64, merge: bool) {
+    let idx: u64 = 0
+    let found_entry = find_entry(entries, p.key)
+    if found_entry is .Some(i) {
+        idx = i
+    } else {
+        entries.push(BookEntry { key: p.key, fen: pos_fen(p), moves: [] })
+        idx = entries.len() - 1
+    }
+    for j in 0..entries[idx].moves.len() {
+        if entries[idx].moves[j].uci == uci {
+            if merge { entries[idx].moves[j].weight += w } else { entries[idx].moves[j].weight = w }
+            return
+        }
+    }
+    entries[idx].moves.push(BookMove { uci: uci.clone(), weight: w })
+}
+
+/// Standard FEN of p, without the half-move and full-move counters.
+pub fn pos_fen(p: Pos) -> str {
+    let b = std.bytes.Bytes.new()
+    for k in 0u64..8 {
+        let r = 7 - k
+        let gap: u8 = 0
+        for f in 0u64..8 {
+            let pc = p.at(r * 8 + f)
+            if pc >= 12 {
+                gap += 1
+            } else {
+                if gap > 0 { b.push_byte('0' + gap) }
+                gap = 0
+                b.push_byte("PNBRQKpnbrqk".byte(pc))
+            }
+        }
+        if gap > 0 { b.push_byte('0' + gap) }
+        if r > 0 { b.push_byte('/') }
+    }
+    let s = b.to_str() ?? ""
+    let rights = ""
+    if p.castle & WK != 0 { rights.push("K") }
+    if p.castle & WQ != 0 { rights.push("Q") }
+    if p.castle & BK != 0 { rights.push("k") }
+    if p.castle & BQ != 0 { rights.push("q") }
+    if rights.is_empty() { rights.push("-") }
+    let ep = "-"
+    if p.ep != NO_SQ { ep = square_of(p.ep) }
+    "$s ${if p.stm == WHITE { "w" } else { "b" }} $rights $ep"
+}
+
+priv fn square_of(s: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte((s & 7).to_u8() + 'a')
+    b.push_byte((s >> 3).to_u8() + '1')
+    b.to_str() ?? "-"
+}
+
+priv fn root_weight(ms: str) -> Option<u64> {
+    if ms == "e2e4" { .Some(40) }
+    else if ms == "d2d4" { .Some(35) }
+    else if ms == "c2c4" { .Some(15) }
+    else if ms == "g1f3" { .Some(10) }
+    else { .None }
+}
+
+priv fn after_e4_weight(ms: str) -> Option<u64> {
+    if ms == "e7e5" { .Some(35) }
+    else if ms == "c7c5" { .Some(35) }
+    else if ms == "e7e6" { .Some(15) }
+    else if ms == "c7c6" { .Some(15) }
+    else { .None }
+}
+
+priv fn after_d4_weight(ms: str) -> Option<u64> {
+    if ms == "d7d5" { .Some(40) }
+    else if ms == "g8f6" { .Some(40) }
+    else if ms == "e7e6" { .Some(10) }
+    else if ms == "f7f5" { .Some(10) }
+    else { .None }
+}
+
+priv fn line_weight(ply: u64, first: str, ms: str) -> (u64, bool) {
+    if ply == 0 {
+        if root_weight(ms) is .Some(w) { return (w, true) }
+    }
+    if ply == 1 {
+        if first == "e2e4" {
+            if after_e4_weight(ms) is .Some(w) { return (w, true) }
+        }
+        if first == "d2d4" {
+            if after_d4_weight(ms) is .Some(w) { return (w, true) }
+        }
+    }
+    let w = if ply >= 22 { 10 } else { 100 - ply * 4 }
+    (w, false)
+}
+
+priv fn replay_ok(t: Tables, p: Pos, ms: str) -> u64 {
+    parse_move(t, p, ms)
+}
+
+/// Replays every default line with the engine's legal move generation and builds the book text.
+pub fn build_default_book_text(t: Tables) -> str fails { BadBook, BadFen } {
+    let entries: Vec<BookEntry> = []
+    for li in 0..DEFAULT_LINES.len() {
+        let p = parse_fen(t, START_FEN)?
+        let tokens: Vec<str> = []
+        for x in DEFAULT_LINES[li].split(" ") { if !x.is_empty() { tokens.push(x.clone()) } }
+        let first: str = ""
+        for mi in 0..tokens.len() {
+            let ms = tokens[mi]
+            let ply = mi
+            let m = replay_ok(t, p, ms)
+            if m == 0 { fail BadBook { line: li, mv: ms.clone() } }
+            let (w, fixed) = line_weight(ply, first, ms)
+            add_move(mut entries, p, ms, w, !fixed)
+            if mi == 0 { first = ms.clone() }
+            let q = p
+            make_move(t, mut q, m)
+            p = q
+        }
+    }
+    // Explicit first-move and reply weights, including replies with no line behind them.
+    let root = parse_fen(t, START_FEN)?
+    for ms in ["e2e4", "d2d4", "c2c4", "g1f3"] {
+        if root_weight(ms) is .Some(w) { add_move(mut entries, root, ms, w, false) }
+    }
+    let p4 = root
+    make_move(t, mut p4, replay_ok(t, root, "e2e4"))
+    for ms in ["e7e5", "c7c5", "e7e6", "c7c6"] {
+        if after_e4_weight(ms) is .Some(w) { add_move(mut entries, p4, ms, w, false) }
+    }
+    let pd = root
+    make_move(t, mut pd, replay_ok(t, root, "d2d4"))
+    for ms in ["d7d5", "g8f6", "e7e6", "f7f5"] {
+        if after_d4_weight(ms) is .Some(w) { add_move(mut entries, pd, ms, w, false) }
+    }
+    let out = ""
+    for i in 0..entries.len() {
+        if i > 0 { out.push("\n") }
+        out.push(entries[i].fen)
+        out.push(" |")
+        for j in 0..entries[i].moves.len() {
+            out.push(" ")
+            out.push(entries[i].moves[j].uci)
+            out.push(":")
+            out.push("${entries[i].moves[j].weight}")
+        }
+    }
+    out
+}
+
+/// Parses book text. Malformed lines and positions are skipped, never fatal.
+pub fn Book.parse(t: Tables, text: str, seed: u64) -> Book {
+    let b = Book { entries: [], rng: if seed == 0 { 1 } else { seed } }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split("|")
+        if parts.len() < 2 { continue }
+        let fen = parts[0].trim()
+        let p = parse_fen(t, fen) catch { BadFen {} => continue }
+        let rest = parts[1].trim()
+        for tok in rest.split(" ") {
+            if tok.is_empty() { continue }
+            let kv = tok.split(":")
+            if kv.len() < 2 { continue }
+            let uci = kv[0].trim()
+            if uci.is_empty() { continue }
+            let w = std.num.parse_u64(kv[1].trim()) ?? 0
+            if w == 0 { continue }
+            // Keep only moves that are legal in this position.
+            if parse_move(t, p, uci) == 0 { continue }
+            add_move(mut b.entries, p, uci, w, true)
+        }
+    }
+    b
+}
+
+pub fn Book.embedded(t: Tables, seed: u64) -> Book {
+    let text = ""
+    for line in BOOK_LINES {
+        text.push(line)
+        text.push("\n")
+    }
+    Book.parse(t, text, seed)
+}
+
+/// Loads an external book; an empty path means the embedded book. Missing or bad files give an
+/// empty book (normal search).
+pub fn Book.load(t: Tables, path: str, seed: u64) -> Book needs { std.sys.Fs } {
+    if path.is_empty() { return Book.embedded(t, seed) }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    Book.parse(t, text, seed)
+}
+
+/// Applies OwnBook and BookDepth before asking the book.
+pub fn Book.choose_guarded(mut b: Book, t: Tables, p: Pos, own: bool, depth: u64, ply: u64) -> Option<u64> {
+    if !own || ply >= depth { return .None }
+    b.choose(t, p)
+}
+
+/// Picks a legal move by weight from the book entry for p, or .None when out of book.
+pub fn Book.choose(mut b: Book, t: Tables, p: Pos) -> Option<u64> {
+    let idx: u64 = 0
+    if find_entry(b.entries, p.key) is .Some(i) { idx = i } else { return .None }
+    let total: u64 = 0
+    for j in 0..b.entries[idx].moves.len() {
+        let mv = parse_move(t, p, b.entries[idx].moves[j].uci)
+        if mv != 0 { total += b.entries[idx].moves[j].weight }
+    }
+    if total == 0 { return .None }
+    b.rng = next_rng(b.rng ^ p.key ^ std.perf.now_ns())
+    let r = b.rng % total
+    for j in 0..b.entries[idx].moves.len() {
+        let mv = parse_move(t, p, b.entries[idx].moves[j].uci)
+        if mv != 0 {
+            let w = b.entries[idx].moves[j].weight
+            if r < w { return .Some(mv) }
+            r -= w
+        }
+    }
+    .None
+}

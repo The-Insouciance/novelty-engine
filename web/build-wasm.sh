@@ -15,6 +15,7 @@ mkdir -p "$pkg/src" build/site
 cp wasm/package.blood "$pkg/"
 cp wasm/web.blood "$pkg/src/"
 for f in bitboard position movegen see tt search nnue net_data uci; do cp "../src/$f.blood" "$pkg/src/"; done
+cp ../book/book.blood ../book/book_data.blood "$pkg/src/"
 cd "$pkg"
 blood build hemorook --target wasm32-unknown-unknown --emit cdylib --opt 3 --lto thin -o ../site/novelty.wasm
 ls -l ../site/novelty.wasm

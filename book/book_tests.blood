@@ -1,0 +1,74 @@
+namespace hemorook
+
+test "book start position returns a book move" {
+    let t = Tables.new()
+    let b = Book.embedded(t, 12345)
+    let p = parse_fen(t, START_FEN)?
+    let m = b.choose_guarded(t, p, true, 20, 0)
+    assert m is .Some
+    if m is .Some(x) {
+        let s = move_str(x)
+        assert s == "e2e4" || s == "d2d4" || s == "c2c4" || s == "g1f3"
+    }
+}
+
+test "book after 1. d4 stays in book through every default line" {
+    let t = Tables.new()
+    let b = Book.embedded(t, 4242)
+    let p = parse_fen(t, START_FEN)?
+    make_move(t, mut p, parse_move(t, p, "d2d4"))
+    assert b.choose(t, p).is_some()
+    for li in 0..DEFAULT_LINES.len() {
+        let q = parse_fen(t, START_FEN)?
+        for ms in DEFAULT_LINES[li].split(" ") {
+            if ms.is_empty() { continue }
+            // Before every move of every line, including after each black move, the book answers.
+            assert b.choose(t, q).is_some()
+            let m = parse_move(t, q, ms)
+            assert m != 0
+            make_move(t, mut q, m)
+        }
+    }
+}
+
+test "book middlegame falls through and options disable it" {
+    let t = Tables.new()
+    let b = Book.embedded(t, 7)
+    let mid = parse_fen(t, "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10")?
+    assert b.choose(t, mid).is_none()
+    let p = parse_fen(t, START_FEN)?
+    assert b.choose_guarded(t, p, false, 20, 0).is_none()
+    assert b.choose_guarded(t, p, true, 0, 0).is_none()
+    assert b.choose_guarded(t, p, true, 20, 20).is_none()
+}
+
+test "book lookup transposes by position key" {
+    let t = Tables.new()
+    let b = Book.embedded(t, 99)
+    let p = parse_fen(t, START_FEN)?
+    for ms in "c2c4 d7d5 d2d4".split(" ") {
+        let m = parse_move(t, p, ms)
+        assert m != 0
+        make_move(t, mut p, m)
+    }
+    let m = b.choose(t, p)
+    assert m is .Some
+    if m is .Some(x) {
+        let s = move_str(x)
+        assert s == "e7e6" || s == "c7c6"
+    }
+}
+
+test "default book replay matches embedded" {
+    let t = Tables.new()
+    let built = build_default_book_text(t) catch {
+        BadBook { .. } => { assert false; return }
+        BadFen {} => { assert false; return }
+    }
+    let text = ""
+    for line in BOOK_LINES {
+        if !text.is_empty() { text.push("\n") }
+        text.push(line)
+    }
+    assert built == text
+}

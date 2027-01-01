@@ -25,6 +25,7 @@ priv struct Engine {
     started: u64
     cancelled: bool
     finished: bool
+    book: Book
 }
 
 /// Builds the engine with a table of `mb` MiB. 0 means the network could not be read.
@@ -32,8 +33,9 @@ priv struct Engine {
 pub fn nv_new(mb: u32) -> u64 {
     let e = Env.new(mb.to_u64(), 1) catch { BadNet {} => return 0 }
     let p = parse_fen(e.tb, START_FEN) catch { BadFen {} => return 0 }
+    let book = Book.embedded(e.tb, 1)
     std.hot.box_new(Engine {
-        e: move e, w: Worker.new(0), g: Game { pos: p, keys: [p.key] }, sans: [],
+        e: move e, w: Worker.new(0), g: Game { pos: p, keys: [p.key] }, sans: [], book: move book,
         lim: Limits { soft: 0, hard: 0, depth: 0, nodes: 0, quiet: true },
         d: 1, maxd: 1, prev: 0, started: 0, cancelled: false, finished: true
     })
@@ -214,6 +216,12 @@ priv fn run(mut x: Engine, depth: u64, nodes: u64) -> str needs { std.sys.Stdio,
     x.e.stop.store(false, .Relaxed)
     let _ = x.e.tt.age.fetch_add(1, .Relaxed)
     x.e.nodes[0].store(0, .Relaxed)
+    if x.g.keys.len() > 0 && x.g.keys.len() - 1 < 20 {
+        x.book.rng = clock_ns() ^ x.g.pos.key
+        if x.book.choose(x.e.tb, x.g.pos) is .Some(bm) {
+            return "${move_str(bm)}\ncp 0\n0 0\n"
+        }
+    }
     load_root(mut x.w, x.g)
     think(x.e, mut x.w, Limits { soft: 0, hard: 0, depth: if depth == 0 && nodes == 0 { 1 } else { depth }, nodes, quiet: true })
     // A search cut off by its budget was still inside its last depth.

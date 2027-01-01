@@ -96,10 +96,17 @@ export function toWhitePov(score: Score, sideToMove: "w" | "b"): Score {
   return sideToMove === "w" ? { kind: score.kind, value: score.value } : { kind: score.kind, value: -score.value };
 }
 
-/** White's expected result in percent from a White-POV score. */
+/**
+ * White's expected result in percent from a White-POV score.
+ * Lichess's curve, with scores capped at ±1000 centipawns and mate mapped to the same cap
+ * (about 97.5/2.5, not 100/0). Calibration in docs/calibration.md found Novelty's cp on the
+ * same scale as Stockfish's (b = 0.990, 95% CI 0.977-1.004), so the Lichess constant stays.
+ */
 export function toWinPercent(score: Score): number {
-  if (score.kind === "mate") return score.value > 0 ? 100 : score.value < 0 ? 0 : 50;
-  return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * score.value)) - 1);
+  const capped = 1000;
+  if (score.kind === "mate") return toWinPercent({ kind: "cp", value: score.value > 0 ? capped : score.value < 0 ? -capped : 0 });
+  const cp = Math.max(-capped, Math.min(capped, score.value));
+  return 100 / (1 + Math.exp(-0.00368208 * cp));
 }
 
 export const START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";

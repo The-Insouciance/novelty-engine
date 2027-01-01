@@ -1,7 +1,7 @@
 namespace hemorook
 
 /// `hemorook` speaks UCI; `hemorook bench` or `hemorook perft 6` runs one command and exits.
-pub fn main() needs { std.sys.Stdio, std.sys.Env, AnalysisClock } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, AnalysisClock } {
     let args = std.os.args()
     provide { std.tasks.PoolTasks } { uci_loop(move args) }
 }

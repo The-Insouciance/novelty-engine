@@ -180,8 +180,12 @@ test("scores convert to White POV and win percent", () => {
   );
   expect(black).toEqual({ kind: "cp", value: -120 });
   expect(toWinPercent({ kind: "cp", value: 0 })).toBe(50);
-  expect(toWinPercent({ kind: "mate", value: 3 })).toBe(100);
-  expect(toWinPercent({ kind: "mate", value: -2 })).toBe(0);
+  // Mate uses the same ±1000 cap as a centipawn score: about 97.5/2.5, not 100/0.
+  expect(toWinPercent({ kind: "mate", value: 3 })).toBeCloseTo(97.5447, 3);
+  expect(toWinPercent({ kind: "mate", value: -2 })).toBeCloseTo(2.4553, 3);
+  expect(toWinPercent({ kind: "cp", value: 1000 })).toBeCloseTo(97.5447, 3);
+  expect(toWinPercent({ kind: "cp", value: 2000 })).toBe(toWinPercent({ kind: "cp", value: 1000 }));
+  expect(toWinPercent({ kind: "cp", value: -2000 })).toBe(toWinPercent({ kind: "cp", value: -1000 }));
 });
 
 test("whole games: against random moves with each colour, then against itself", async () => {

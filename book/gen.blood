@@ -1,0 +1,35 @@
+/// Builds the default opening book by replaying DEFAULT_LINES with engine movegen.
+namespace hemorook.bookgen
+
+pub fn build() -> Option<str> needs { std.sys.Stdio } {
+    let t = hemorook.Tables.new()
+    let text = hemorook.build_default_book_text(t) catch {
+        hemorook.BadBook { line, mv } => {
+            std.sys.Stdio.eprintln("illegal move $mv in line ${line + 1} (${hemorook.LINE_NAMES[line]})")
+            return .None
+        },
+        hemorook.BadFen {} => {
+            std.sys.Stdio.eprintln("bad starting FEN")
+            return .None
+        }
+    }
+    .Some(text)
+}
+
+/// The embedded source: one `pub const BOOK_LINES` array holding one line per position.
+pub fn data_text(text: str) -> str {
+    let n = text.lines().len()
+    let data = "/// Generated from book/book.txt by replaying DEFAULT_LINES with engine movegen. Do not edit.\nnamespace hemorook\n\npub const BOOK_LINES: [str; $n] = [\n"
+    for line in text.lines() {
+        data.push("    \"")
+        data.push(line)
+        data.push("\",\n")
+    }
+    data.push("]\n")
+    data
+}
+
+/// Writes book/book.txt to stdout.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if build() is .Some(text) { std.sys.Stdio.write_out("$text\n")? }
+}

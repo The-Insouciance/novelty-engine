@@ -1,0 +1,6 @@
+/// Writes the embedded book source to stdout, from the same replay as book/book.txt.
+namespace hemorook.bookembed
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if hemorook.bookgen.build() is .Some(text) { std.sys.Stdio.write_out("${hemorook.bookgen.data_text(text)}")? }
+}
