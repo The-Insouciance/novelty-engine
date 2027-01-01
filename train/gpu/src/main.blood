@@ -1,6 +1,8 @@
 /// Trains the evaluation network on a graphics card. Same steps and same file as `src/train.blood`, one king zone.
 ///
-///   gpu DATA OUT.net HL STEPS LR SLICES
+///   gpu DATA OUT.net HL STEPS LR SLICES [SHARE]
+///
+/// SHARE, from 0 to 1, is how much the result of the game counts next to the score, where the result is known.
 namespace gpu
 
 priv const BATCH: u64 = 16384
@@ -58,7 +60,7 @@ priv fn unpack(data: [u8], at: u64, mut b: Batch, pos: u64) {
         let c = (if pc >= 6 { pc - 6 } else { pc + 6 }) * 64 + (s ^ 56 ^ m1)
         b.feats[pos * 32 + i] = (a | (c << 16)).to_u32()
     }
-    b.info[pos] = (n | (cp << 16)).to_u32()
+    b.info[pos] = (n | ((data[at + 26].to_u64() & 3) << 6) | (cp << 16)).to_u32()
 }
 
 /// Fills the lists of one slice with a counting sort. Entries go after the `used` first ones; returns the new end.
@@ -108,9 +110,9 @@ priv fn index(mut b: Batch, slice: u64, each: u64, used: u32) -> u32 {
     sum
 }
 
-priv fn program(hl: u64, body: str) -> u32 needs { Gl, std.sys.Stdio, std.mem.Arena } fails { std.Malformed } {
+priv fn program(hl: u64, share: f64, body: str) -> u32 needs { Gl, std.sys.Stdio, std.mem.Arena } fails { std.Malformed } {
     let sh = Gl.create_shader(0x91B9)
-    let text = std.ffi.CStr.from_str("#version 460\n#define H ${hl}u\n$body")?
+    let text = std.ffi.CStr.from_str("#version 460\n#define H ${hl}u\n#define SHARE float($share)\n$body")?
     Gl.shader_source(sh, 1, [text.as_ptr()], .None)
     Gl.compile(sh)
     let pr = Gl.create_program()
@@ -141,7 +143,7 @@ priv fn buffer(slot: u32, bytes: u64) -> u32 needs { Gl } {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let a = std.os.args()
     if a.len() < 6 {
-        std.sys.Stdio.eprintln("usage: gpu DATA OUT.net HL STEPS LR SLICES")
+        std.sys.Stdio.eprintln("usage: gpu DATA OUT.net HL STEPS LR SLICES [SHARE]")
         return 2
     }
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(a[0]))?
@@ -195,6 +197,7 @@ priv fn train(data: [u8], a: Vec<str>) -> bool needs { std.sys.Stdio, std.sys.Fs
     let steps = std.num.parse_u64(a[3]) ?? 1000
     let lr0 = (std.num.parse_f64(a[4]) ?? 0.001).to_f32()
     let slices = std.num.parse_u64(a[5]) ?? 8
+    let share = if a.len() > 6 { std.num.parse_f64(a[6]) ?? 0.0 } else { 0.0 }
     if hl % 256 != 0 || slices == 0 || BATCH / CHUNK % slices != 0 { return false }
     let total = data.len() / 32
     let n = 785 * hl + 8
@@ -244,15 +247,15 @@ priv fn train(data: [u8], a: Vec<str>) -> bool needs { std.sys.Stdio, std.sys.Fs
     let bias = 0u32
     let adam = 0u32
     provide { std.mem.Arena } {
-        forward = program(hl, FORWARD)?
-        gather = program(hl, GATHER)?
-        sums = program(hl, TOTAL)?
-        bias = program(hl, BIAS)?
-        adam = program(hl, ADAM)?
+        forward = program(hl, share, FORWARD)?
+        gather = program(hl, share, GATHER)?
+        sums = program(hl, share, TOTAL)?
+        bias = program(hl, share, BIAS)?
+        adam = program(hl, share, ADAM)?
     }
     let held: u64 = 262144
     let span = total - held - CHUNK
-    std.sys.Stdio.eprintln("positions $total params $n card ${Gl.get_string(0x1F01).to_str() ?? "?"}")
+    std.sys.Stdio.eprintln("positions $total params $n share $share card ${Gl.get_string(0x1F01).to_str() ?? "?"}")
     let t0 = std.perf.now_ns()
     for s in 1u64..=steps {
         let starts: Vec<u64> = Vec.with_capacity(BATCH / CHUNK)

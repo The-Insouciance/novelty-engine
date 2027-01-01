@@ -75,6 +75,41 @@ scripts/sprt.sh NEW OLD         # does the change gain strength?
 
 Upstream still moves fast, so sync the fork before starting work and keep Novelty-specific changes small and clearly marked. That keeps future syncs boring, which is what we want.
 
+### Train the network
+
+The full data set is 20 downloads that become 8 GB of positions. One is enough to try it. On Ubuntu, install
+`python3-venv` first.
+
+```sh
+blood build hemorook.prep.main --opt 3 --lto thin -o build/prep
+blood build hemorook.train.main --opt 3 --lto thin -o build/train
+python3 -m venv train/.venv && train/.venv/bin/pip install numpy pyarrow
+train/.venv/bin/python train/fetch.py 0 19                  # first and last download
+cat train/data/evals_*.bin > train/data/all.bin
+build/train train/data/all.bin nets/new.net 1024 600000 0.001 1 8   # units, steps, rate, king zones, threads
+python3 scripts/embed.py nets/new.net                       # then build the engine again
+```
+
+On Linux, [`train/gpu`](train/gpu/src/main.blood) does the same on a graphics card, nine times faster on ours. It needs only the driver:
+
+```sh
+cd train/gpu && blood build --opt 3 -o ../../build/train-gpu && cd ../..
+build/train-gpu train/data/all.bin nets/new.net 1024 600000 0.001 32 0.2   # 32 splits each batch; the result of a game counts for 0.2
+```
+
+The current network also learned from the engine's own games. To add some, before training:
+
+```sh
+blood build hemorook.selfplay.main --opt 3 --lto thin -o build/selfplay
+blood build hemorook.mix.main --opt 3 --lto thin -o build/mix
+build/selfplay 1 5000 60 > train/data/self.bin              # seed, positions a move, minutes; one core
+build/mix 262144 train/data/all.bin train/data/self.bin > train/data/mixed.bin   # keeps that many for validation
+```
+
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) explains how to change the engine and prove that the change helps.
+- [`deploy/`](deploy/README.md) runs the bot on Lichess from any Ubuntu server.
+- [`web/`](web/README.md) is the site: the same engine, compiled to WebAssembly.
+
 ## Credits
 
 - [Facundo Gonzalez](https://github.com/Facug03) and [Hemorook](https://github.com/Facug03/hemorook), the engine this is forked from.

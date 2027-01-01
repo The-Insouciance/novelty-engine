@@ -19,6 +19,8 @@ void main() {
     uint me = gl_LocalInvocationID.x;
     uint n = info[pos] & 63u;
     float t = 1.0 / (1.0 + exp(-float(int(info[pos]) >> 16) / 400.0));
+    uint result = (info[pos] >> 6) & 3u;
+    if (result != 0u) t = mix(t, float(result - 1u) * 0.5, SHARE);
     uint bucket = (n - 2u) / 4u;
     float s = 0.0;
     for (uint k = 0u; k < K; k++) {

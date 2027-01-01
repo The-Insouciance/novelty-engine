@@ -3,6 +3,16 @@
 Every strength figure comes from a match against the version before the change, with its time control and 95% margin.
 The [decision log](https://hemorook.com/log) has the whole story, including what failed.
 
+## v0.6.0
+
+A search tuned again from top to bottom, and a network that learns from who won.
+
+- **+27 ± 17 Elo against 0.5.0** at 30 seconds plus 0.3 a move, over 472 games. No game was lost on time.
+- **All the numbers of the search tuned again: +11 ± 9 Elo** at 8 seconds plus 0.08 a move, over 1,652 games. Ten of the 36 had never been tuned. The engine now gives up sooner on moves that promise little.
+- **A network that also learns from who won each game: +11 ± 8 Elo** with 20,000 positions a move, over 3,310 games.
+- **A fourth batch of its own games in training: +12 ± 9 Elo** with 20,000 positions a move, over 2,912 games. They are now 52% of the 527 million positions. The network keeps its size and its speed.
+- **Better order of moves.** With 20,000 positions a move each: it minds pieces attacked by cheaper ones (+12 ± 9 Elo), looks early at safe checks (+7 ± 6 Elo) and rewards a quiet move that left nothing good to answer (+11 ± 8 Elo).
+
 ## v0.5.0
 
 A network that learned from more of its own games.

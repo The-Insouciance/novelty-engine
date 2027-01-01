@@ -48,8 +48,18 @@ priv const K_DEEPER: u64 = 22
 priv const K_BONUS_MUL: u64 = 23
 priv const K_BONUS_MAX: u64 = 24
 priv const K_QS_FUT: u64 = 25
-pub const KNOBS: u64 = 26
-pub const KNOB_NAMES: [str; 26] = [
+priv const K_CHECK: u64 = 26
+priv const K_FLEE_MINOR: u64 = 27
+priv const K_FLEE_ROOK: u64 = 28
+priv const K_FLEE_QUEEN: u64 = 29
+priv const K_CORR_DIV: u64 = 30
+priv const K_PIECES: u64 = 31
+priv const K_SING_MARGIN: u64 = 32
+priv const K_REPLY: u64 = 33
+priv const K_LMR_NOISY: u64 = 34
+priv const K_NMP_SLOPE: u64 = 35
+pub const KNOBS: u64 = 36
+pub const KNOB_NAMES: [str; 36] = [
     "RfpMul",
     "NmpMargin",
     "NmpDiv",
@@ -75,19 +85,32 @@ pub const KNOB_NAMES: [str; 26] = [
     "Deeper",
     "BonusMul",
     "BonusMax",
-    "QsFut"
+    "QsFut",
+    "CheckBonus",
+    "FleeMinor",
+    "FleeRook",
+    "FleeQueen",
+    "CorrDiv",
+    "Pieces",
+    "SingMargin",
+    "Reply",
+    "LmrNoisy",
+    "NmpSlope"
 ]
-pub const KNOB: [i64; 26] = [
-    60, 125, 148, 141, 190, 189, 170, 47, 44, 8381, 41, 61, 23,
-    1145, 240, 1823, 1286, 1220, 310, 553, 1394, 87, 17, 278, 2950, 86
+pub const KNOB: [i64; 36] = [
+    64, 102, 175, 177, 152, 196, 87, 0, 24, 8987, 22, 74, 15,
+    1311, 264, 1517, 1329, 1131, 213, 499, 1156, 93, 12, 318, 2846, 135,
+    16241, 5152, 7820, 12251, 26, 184, 32, 41, 40, 29
 ]
-pub const KNOB_LOW: [i64; 26] = [
+pub const KNOB_LOW: [i64; 36] = [
     20, 0, 100, 0, 50, 100, 80, 0, 15, 4000, 15, 25, 5,
-    700, 150, 512, 256, 400, 0, 0, 500, 30, 0, 150, 1600, 20
+    700, 150, 512, 256, 400, 0, 0, 500, 30, 0, 150, 1600, 20,
+    0, 0, 0, 0, 12, 100, 8, 10, 24, 0
 ]
-pub const KNOB_HIGH: [i64; 26] = [
+pub const KNOB_HIGH: [i64; 36] = [
     120, 300, 400, 350, 350, 320, 300, 150, 110, 14000, 80, 110, 50,
-    1700, 350, 2816, 2048, 2200, 1200, 1500, 2500, 180, 60, 450, 4800, 200
+    1700, 350, 2816, 2048, 2200, 1200, 1500, 2500, 180, 60, 450, 4800, 200,
+    30000, 15000, 24000, 32000, 48, 400, 80, 150, 120, 50
 ]
 /// True only in the build that the tuner plays with: the numbers become UCI options.
 pub const TUNING: bool = false
@@ -247,6 +270,34 @@ priv fn bump(mut h: i16, bonus: i64) {
     h = (v + bonus - v * iabs(bonus) / 16384).to_i16()
 }
 
+/// The squares from which each kind of piece would check the other king.
+@inline
+priv fn check_squares(e: Env, p: Pos) -> [u64; 6] {
+    let k = p.king(p.stm ^ 1)
+    let b = bishop_att(e.tb, k, p.occ())
+    let r = rook_att(e.tb, k, p.occ())
+    [0, KNIGHT_ATT[k], b, r, b | r, 0]
+}
+
+@inline(always)
+priv fn is_direct_check(p: Pos, checks: [u64; 6], m: u64) -> bool { checks[p.at(m_from(m)) % 6] & bit(m_to(m)) != 0 }
+
+/// For each kind of piece, the squares where something cheaper attacks it.
+@inline
+priv fn cheaper_attacks(e: Env, p: Pos, pawns: u64) -> [u64; 6] {
+    let them = p.stm ^ 1
+    let occ = p.occ()
+    let minors = pawns
+    let scan = p.pieces(them, KNIGHT)
+    while scan != 0 { minors |= KNIGHT_ATT[scan.trailing_zeros() & 63]; scan = pop_low(scan) }
+    scan = p.pieces(them, BISHOP)
+    while scan != 0 { minors |= bishop_att(e.tb, scan.trailing_zeros(), occ); scan = pop_low(scan) }
+    let rooks = minors
+    scan = p.pieces(them, ROOK)
+    while scan != 0 { rooks |= rook_att(e.tb, scan.trailing_zeros(), occ); scan = pop_low(scan) }
+    [0, pawns, pawns, minors, rooks, 0]
+}
+
 /// Quiet history is split by whether the from and to squares are attacked by pawns.
 @inline(always)
 priv fn hist_at(stm: u64, m: u64, threats: u64) -> u64 {
@@ -309,12 +360,12 @@ priv fn corrected(e: Env, w: Worker, ply: u64, raw: i64) -> i64 {
     let p = w.ps[ply]
     // Scores shrink as pieces leave: keep them on when ahead, trade when behind.
     let left = (p.pt[KNIGHT] | p.pt[BISHOP]).popcount().to_i64() * 3 + p.pt[ROOK].popcount().to_i64() * 5 + p.pt[QUEEN].popcount().to_i64() * 9
-    let v = raw * (192 + left) / 232 * (220 - imin(p.half.to_i64(), 100)) / 220
+    let v = raw * (knob(e, K_PIECES) + left) / (knob(e, K_PIECES) + 40) * (220 - imin(p.half.to_i64(), 100)) / 220
     if e.off & X_CORR == 0 {
         let s = p.stm * CORR_N
         v += (w.corr[s + (p.pawn_key & 16383)].to_i64()
             + w.corr[CORR_N * 2 + s + (p.np_key[0] & 16383)].to_i64()
-            + w.corr[CORR_N * 4 + s + (p.np_key[1] & 16383)].to_i64()) / 24
+            + w.corr[CORR_N * 4 + s + (p.np_key[1] & 16383)].to_i64()) / knob(e, K_CORR_DIV)
     }
     iclamp(v, 0 - MATE_IN + 1, MATE_IN - 1)
 }
@@ -583,7 +634,7 @@ priv fn search(e: Env, mut w: Worker, lim: Limits, alpha0: i64, beta0: i64, dept
             let s = qsearch(e, mut w, lim, alpha, alpha + 1, ply)
             if s <= alpha { return s }
         }
-        if off & X_NMP == 0 && depth >= 3 && guess >= beta && ev >= beta - 20 * depth + knob(e, K_NMP_MARGIN) && ply >= w.nmp_min
+        if off & X_NMP == 0 && depth >= 3 && guess >= beta && ev >= beta - knob(e, K_NMP_SLOPE) * depth + knob(e, K_NMP_MARGIN) && ply >= w.nmp_min
             && beta > 0 - MATE_IN && w.ss[ply - 1].mv != 0 && w.ps[ply].has_pieces(w.ps[ply].stm) {
             let r = 4 + depth / 3 + imin((guess - beta) / knob(e, K_NMP_DIV), 3)
             w.ss[ply].mv = 0
@@ -659,13 +710,15 @@ priv fn search(e: Env, mut w: Worker, lim: Limits, alpha0: i64, beta0: i64, dept
     let nq: u64 = 0
     let nc: u64 = 0
     let skip_quiets = false
+    let checks: [u64; 6] = [0; 6]
     let scored = false
     let dropped = false
     let i = base
     while i < end {
         if i == first && !scored {
             scored = true
-            score_moves(e, mut w, ply, first, end, threats, killer)
+            checks = check_squares(e, w.ps[ply])
+            score_moves(e, mut w, ply, first, end, threats, killer, checks)
         }
         if skip_quiets && !dropped {
             dropped = true
@@ -695,7 +748,7 @@ priv fn search(e: Env, mut w: Worker, lim: Limits, alpha0: i64, beta0: i64, dept
         }
         count += 1
         let hs: i64 = if noisy { w.caph[cap_at(w.ps[ply], m)].to_i64() }
-            else if i <= first && m == tm { quiet_score(e, w, ply, m, threats) }
+            else if (i <= first && m == tm) || is_direct_check(w.ps[ply], checks, m) { quiet_score(e, w, ply, m, threats) }
             else { ms - (if m == killer { 20000 } else { 0 }) }
         let red = e.lmr[(imin(depth, 63) * 64 + imin(count, 63)).to_u64()]
 
@@ -716,7 +769,7 @@ priv fn search(e: Env, mut w: Worker, lim: Limits, alpha0: i64, beta0: i64, dept
         let ext: i64 = 0
         if off & X_SING == 0 && !root && m == tm && excluded == 0 && depth >= 7 && ply < 2 * w.done_depth + 8
             && tt_depth(d) >= depth - 3 && tbd & B_LOWER != 0 && iabs(ts) < MATE_IN {
-            let sb = ts - 2 * depth
+            let sb = ts - knob(e, K_SING_MARGIN) * depth / 16
             w.ss[ply].excluded = m
             let s = search(e, mut w, lim, sb - 1, sb, (depth - 1) / 2, ply, cut)
             w.ss[ply].excluded = 0
@@ -745,7 +798,7 @@ priv fn search(e: Env, mut w: Worker, lim: Limits, alpha0: i64, beta0: i64, dept
         let s: i64 = 0
         if off & X_LMR == 0 && depth >= 2 && count > (if root { 2 } else { 1 }) && (!noisy || ms < GOOD_CAP / 2 || cut) {
             let r = red
-            if noisy { r = r * 2 / 3 }
+            if noisy { r = r * knob(e, K_LMR_NOISY) / 96 }
             if cut { r += knob(e, K_LMR_CUT) }
             if was_pv { r -= knob(e, K_LMR_PV) }
             if !improving { r += knob(e, K_LMR_IMPROVING) }
@@ -809,7 +862,7 @@ priv fn search(e: Env, mut w: Worker, lim: Limits, alpha0: i64, beta0: i64, dept
         // Nothing worked here, so the quiet move that led to this position was a good one.
         let last = w.ss[ply - 1].mv
         if last != 0 && !is_noisy(last) {
-            let bonus = imin(knob(e, K_BONUS_MUL) * depth - 100, knob(e, K_BONUS_MAX)) / 2
+            let bonus = imin(knob(e, K_BONUS_MUL) * depth - 100, knob(e, K_BONUS_MAX)) * knob(e, K_REPLY) / 100
             let before = pawn_threats(w.ps[ply - 1])
             update_quiet(mut w, ply - 1, last, before, bonus)
         }
@@ -825,13 +878,20 @@ priv fn search(e: Env, mut w: Worker, lim: Limits, alpha0: i64, beta0: i64, dept
 }
 
 @inline @overflow(wrap)
-priv fn score_moves(e: Env, mut w: Worker, ply: u64, from: u64, end: u64, threats: u64, killer: u64) {
+priv fn score_moves(e: Env, mut w: Worker, ply: u64, from: u64, end: u64, threats: u64, killer: u64, checks: [u64; 6]) {
+    let bad = cheaper_attacks(e, w.ps[ply], threats)
     for i in from..end {
         let m = w.mv[i].to_u64()
         let v = if is_noisy(m) {
             GOOD_CAP + noisy_score(w, ply, m)
         } else {
-            quiet_score(e, w, ply, m, threats) + (if m == killer { 20000 } else { 0 })
+            // A check that does not lose the piece is worth an early look.
+            let check = is_direct_check(w.ps[ply], checks, m) && see_ge(e.tb, w.ps[ply], m, 0)
+            let t = w.ps[ply].at(m_from(m)) % 6
+            let worth: i64 = if t == QUEEN { knob(e, K_FLEE_QUEEN) } else if t == ROOK { knob(e, K_FLEE_ROOK) } else { knob(e, K_FLEE_MINOR) }
+            let flee: i64 = if bad[t] & bit(m_from(m)) != 0 { worth } else { 0 }
+            let hang: i64 = if bad[t] & bit(m_to(m)) != 0 { worth } else { 0 }
+            quiet_score(e, w, ply, m, threats) + flee - hang + (if m == killer { 20000 } else { 0 }) + (if check { knob(e, K_CHECK) } else { 0 })
         }
         w.sc[i] = pack(v, m)
     }

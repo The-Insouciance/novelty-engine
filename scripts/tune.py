@@ -7,6 +7,7 @@ ENGINE is a build with `TUNING` set to true in src/search.blood, so the numbers 
 round nudges all of them at once, half up and half down at random, and plays the two sides of the
 nudge against each other. The numbers then drift towards whatever wins. The plan is fixed by the GAMES
 of the first call; later calls go on along the same plan. TC and CONCURRENCY come from the environment.
+With NODES=20000 each side gets that many positions a move instead of a clock, as in scripts/sprt.sh.
 
 The result is a suggestion: copy the values to KNOB, build normally, and test them with scripts/sprt.sh.
 """
@@ -21,11 +22,14 @@ import sys
 import threading
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TC, WORKERS = os.environ.get("TC", "1+0.01"), int(os.environ.get("CONCURRENCY", "5"))
+NODES, WORKERS = os.environ.get("NODES"), int(os.environ.get("CONCURRENCY", "5"))
+TC = f"{NODES} nodes" if NODES else os.environ.get("TC", "1+0.01")
+LIMIT = ["tc=inf", f"nodes={NODES}"] if NODES else [f"tc={TC}"]
 GAMES = 4  # per nudge: two openings, each with both colours
 ALPHA, GAMMA = 0.602, 0.101
 # The last nudge spans this share of a number's range to each side, and moves it by this share of that.
-SPAN, RATE = 0.06, 0.06
+# Wide nudges and small moves: with a larger RATE, luck moves the numbers more than the games do.
+SPAN, RATE = 0.12, 0.002
 
 
 def knobs(engine):
@@ -37,10 +41,10 @@ def knobs(engine):
 def play(engine, plus, minus, seed):
     side = lambda name, v: ["-engine", f"name={name}", f"cmd={engine}"] + [f"option.{k}={round(x)}" for k, x in v.items()]
     cmd = [ROOT / ".tools/fastchess", *side("plus", plus), *side("minus", minus),
-           "-each", "proto=uci", f"tc={TC}", "option.Hash=16",
-           "-openings", f"file={ROOT}/.tools/8moves_v3.pgn", "format=pgn", "order=random", "-srand", str(seed), "-repeat",
+           "-each", "proto=uci", *LIMIT, "option.Hash=16",
+           "-openings", f"file={ROOT}/.tools/UHO_4060_v4.epd", "format=epd", "order=random", "-srand", str(seed), "-repeat",
            "-rounds", str(GAMES // 2), "-concurrency", "1", "-recover",
-           "-draw", "movenumber=40", "movecount=8", "score=10", "-resign", "movecount=4", "score=700", "twosided=true"]
+           "-draw", "movenumber=40", "movecount=8", "score=10", "-resign", "movecount=3", "score=400", "twosided=true"]
     out = subprocess.run(cmd, text=True, capture_output=True, timeout=600, cwd=ROOT / "results").stdout
     w, l, d = map(int, re.findall(r"Wins: (\d+), Losses: (\d+), Draws: (\d+)", out)[-1])
     return w, l, d, len(re.findall(r"Finished game .*on time", out))
@@ -89,8 +93,12 @@ def main(engine, path, games):
             f.result()
     path.write_text(json.dumps(st) + "\n")
     print(f"{st['done'] * GAMES} games, {st['w']}-{st['l']}-{st['d']}, {st['late']} lost on time")
-    for m, x in st["at"].items():
-        print(f"  {m:<14}{spec[m][0]:>6} -> {round(x)}")
+    # Every value is still a little noisy, so the suggestion is the average of the last third of the run.
+    tail = st["path"][len(st["path"]) * 2 // 3:]
+    best = [round(sum(row[i + 1] for row in tail) / len(tail)) for i in range(len(spec))]
+    for m, x in zip(spec, best):
+        print(f"  {m:<14}{spec[m][0]:>6} -> {x}")
+    print("KNOB:", ", ".join(map(str, best)))
 
 
 if len(sys.argv) != 4:

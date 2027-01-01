@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs or updates the Lichess bot on Ubuntu 24.04 x86-64. Run as root from a checkout:
-#   sudo deploy/install.sh v0.5.0
+#   sudo deploy/install.sh v0.6.0
 # Works on any provider. It never upgrades the Lichess account or starts the bot on a first install.
 set -euo pipefail
 TAG="${1:?usage: install.sh vX.Y.Z}"
