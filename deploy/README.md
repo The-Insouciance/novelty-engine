@@ -15,9 +15,9 @@ the provider. The bot only makes outgoing connections, so it needs no domain and
 
 With cloud-init: paste `cloud-init.yaml` as user data and pick your SSH key. Without it, over SSH:
 
-    git clone --branch v0.5.0 https://github.com/Facug03/hemorook && cd hemorook
+    git clone --branch v0.6.0 https://github.com/Facug03/hemorook && cd hemorook
     sudo deploy/harden.sh           # then check that a second SSH session still opens
-    sudo deploy/install.sh v0.5.0
+    sudo deploy/install.sh v0.6.0
 
 Then put the token in, in an editor on the server, and start:
 

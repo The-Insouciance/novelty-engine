@@ -16,8 +16,8 @@ When no move improves the score, the quiet move just before gets half the usual 
 
 ## Result
 
-A clear gain in a few thousand games. Each side looked at a fixed number of positions per move. The change adds one small update to positions that fail, so its cost in speed should be tiny, but it has not been measured yet.
+A clear gain in a few thousand games. Each side looked at a fixed number of positions per move. The change adds one small update to positions that fail. Measured on the desktop, its cost in speed is too small to tell from noise.
 
 ## What next
 
-Two more small ideas wait their turn: look less at quiet moves when the best known move is a capture, and stop early when the table alone shows a score far above what is needed.
+Two more small ideas went to the test after this one, about trusting what the table already knows.

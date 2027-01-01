@@ -5,6 +5,6 @@
 package_update: true
 packages: [git]
 runcmd:
-  - [git, clone, -q, --branch, v0.5.0, "https://github.com/Facug03/hemorook", /opt/hemorook-src]
+  - [git, clone, -q, --branch, v0.6.0, "https://github.com/Facug03/hemorook", /opt/hemorook-src]
   - [/opt/hemorook-src/deploy/harden.sh]
-  - [/opt/hemorook-src/deploy/install.sh, v0.5.0]
+  - [/opt/hemorook-src/deploy/install.sh, v0.6.0]
