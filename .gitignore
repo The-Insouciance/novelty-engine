@@ -14,3 +14,7 @@ __pycache__/
 # Calibration data and cached engine wasm
 /tools/calibration/data/
 /tools/calibration/.cache/
+
+# Local Blood toolchain (scripts/get_blood.sh) and built opening books
+/.blood/
+*.book

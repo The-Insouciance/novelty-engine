@@ -307,3 +307,16 @@ pub fn Book.choose(mut b: Book, t: Tables, p: Pos) -> Option<u64> {
     }
     .None
 }
+
+/// The book entry for p: `.Some` with every legal book move in UCI, or `.None` when p is not
+/// in the book.
+pub fn Book.lookup(b: Book, t: Tables, p: Pos) -> Option<Vec<str>> {
+    let idx: u64 = 0
+    if find_entry(b.entries, p.key) is .Some(i) { idx = i } else { return .None }
+    let out: Vec<str> = []
+    for j in 0..b.entries[idx].moves.len() {
+        let uci = b.entries[idx].moves[j].uci
+        if parse_move(t, p, uci) != 0 { out.push(uci.clone()) }
+    }
+    .Some(out)
+}
