@@ -1,7 +1,16 @@
 namespace hemorook
 
-/// `hemorook` speaks UCI; `hemorook bench` or `hemorook perft 6` runs one command and exits.
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, AnalysisClock } {
+/// `hemorook` speaks UCI; `hemorook bench`, `hemorook perft 6`, `hemorook analyze FILE.pgn`
+/// or `hemorook book build FILE.pgn -o OUT.book` runs one command and exits.
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, AnalysisClock } {
     let args = std.os.args()
-    provide { std.tasks.PoolTasks } { uci_loop(move args) }
+    if args.len() > 0 && args[0] == "analyze" {
+        hemorook.analyze.run(args)
+    } else if args.len() > 1 && args[0] == "book" && args[1] == "build" {
+        hemorook.bookbuild.run(args)
+    } else if args.len() > 0 && args[0] == "arena" {
+        provide { std.tasks.PoolTasks } { hemorook.arena.run(args) }
+    } else {
+        provide { std.tasks.PoolTasks } { uci_loop(move args) }
+    }
 }

@@ -1,0 +1,195 @@
+namespace hemorook.arena
+
+test "openings stay deterministic from the seed and cover 6 to 12 plies" {
+    let t = hemorook.Tables.new()
+    let b1 = hemorook.Book.embedded(t, 1)
+    let a = make_openings(t, b1, 42, 4)
+    let b2 = hemorook.Book.embedded(t, 1)
+    let b = make_openings(t, b2, 42, 4)
+    for i in 0..4 {
+        assert a[i].plies == b[i].plies
+        assert a[i].moves.len() == b[i].moves.len()
+        for j in 0..a[i].moves.len() { assert a[i].moves[j] == b[i].moves[j] }
+        assert a[i].plies >= 6 && a[i].plies <= 12
+    }
+}
+
+test "opening list is identical at concurrency 1 and concurrency 4" {
+    let t = hemorook.Tables.new()
+    let b1 = hemorook.Book.embedded(t, 5)
+    let b2 = hemorook.Book.embedded(t, 5)
+    let o1 = ArenaOptions {
+        a: "", b: "", games: 8, movetime: 100, book: "", seed: 5, max_moves: 200,
+        resign_cp: 800, draw_cp: 10, concurrency: 1
+    }
+    let o4 = ArenaOptions {
+        a: "", b: "", games: 8, movetime: 100, book: "", seed: 5, max_moves: 200,
+        resign_cp: 800, draw_cp: 10, concurrency: 4
+    }
+    let a = match_openings(t, b1, o1)
+    let b = match_openings(t, b2, o4)
+    assert a.len() == b.len() && a.len() == 4
+    for i in 0..a.len() {
+        assert a[i].plies == b[i].plies
+        assert a[i].moves.len() == b[i].moves.len()
+        for j in 0..a[i].moves.len() { assert a[i].moves[j] == b[i].moves[j] }
+    }
+}
+
+test "insufficient material covers the bare king cases" {
+    let t = hemorook.Tables.new()
+    let kk = hemorook.parse_fen(t, "8/8/4k3/8/8/4K3/8/8 w - - 0 1")?
+    assert insufficient_material(kk)
+    let kb = hemorook.parse_fen(t, "8/8/4k3/8/8/4K3/8/2B5 w - - 0 1")?
+    assert insufficient_material(kb)
+    let kbb_same = hemorook.parse_fen(t, "8/8/4k3/8/8/2b1K3/8/2B5 w - - 0 1")?
+    assert insufficient_material(kbb_same)
+    let kbb_opp = hemorook.parse_fen(t, "8/8/4k3/8/8/3bK3/8/2B5 w - - 0 1")?
+    assert !insufficient_material(kbb_opp)
+    let kr = hemorook.parse_fen(t, "8/8/4k3/8/8/4K3/8/R7 w - - 0 1")?
+    assert !insufficient_material(kr)
+}
+
+test "info line parsing handles cp, mate, missing score and malformed lines" {
+    let cp = parse_info_score("info depth 3 score cp 42 nodes 100")
+    assert cp.is_some() && cp.unwrap_or(0) == 42
+    let neg = parse_info_score("info depth 2 score cp -15 nps 10")
+    assert neg.is_some() && neg.unwrap_or(0) == 0 - 15
+    let mate = parse_info_score("info depth 4 score mate 3 nodes 5")
+    assert mate.is_some() && mate.unwrap_or(0) == MATE_BASE + 3
+    let mated = parse_info_score("info depth 4 score mate -2 nodes 5")
+    assert mated.is_some() && mated.unwrap_or(0) == 0 - MATE_BASE + (0 - 2)
+    assert parse_info_score("info depth 3 nodes 100 pv e2e4").is_none()
+    assert parse_info_score("info depth 3 score cp xyz nodes 100").is_none()
+    assert parse_info_score("info depth 3 score mate nodes 100").is_none()
+    assert parse_info_score("info score cp").is_none()
+    assert parse_info_score("nonsense line").is_none()
+}
+
+test "Black score cp 200 converts to White being worse" {
+    let raw = parse_info_score("info depth 5 score cp 200 nodes 1")
+    assert raw.is_some()
+    let white = white_eval(raw.unwrap_or(0), false)
+    assert white == 0 - 200
+    assert white_eval(raw.unwrap_or(0), true) == 200
+    let mraw = parse_info_score("info depth 5 score mate 2 nodes 1")
+    assert white_eval(mraw.unwrap_or(0), false) <= 0 - MATE_BASE
+    assert white_eval(mraw.unwrap_or(0), true) >= MATE_BASE
+}
+
+test "resign counter fires on the fourth consecutive ply and resets below threshold" {
+    let adj = AdjudicationState { resign_white: 0, resign_black: 0, draw: 0 }
+    for _i in 0..3 {
+        let r = step_adjudication(mut adj, 800, 10, .Some(900), 10)
+        assert r == 0
+    }
+    assert adj.resign_white == 3
+    let drop = step_adjudication(mut adj, 800, 10, .Some(100), 10)
+    assert drop == 0 && adj.resign_white == 0
+    for _i in 0..3 {
+        let r = step_adjudication(mut adj, 800, 10, .Some(900), 10)
+        assert r == 0
+    }
+    let fire = step_adjudication(mut adj, 800, 10, .Some(900), 10)
+    assert fire == 1 && adj.resign_white == 4
+    let badj = AdjudicationState { resign_white: 0, resign_black: 0, draw: 0 }
+    for _i in 0..3 {
+        let r = step_adjudication(mut badj, 800, 10, .Some(0 - 900), 10)
+        assert r == 0
+    }
+    let bfire = step_adjudication(mut badj, 800, 10, .Some(0 - 900), 10)
+    assert bfire == 2 && badj.resign_black == 4
+    let disabled = AdjudicationState { resign_white: 0, resign_black: 0, draw: 0 }
+    for _i in 0..6 {
+        let r = step_adjudication(mut disabled, 0, 10, .Some(5000), 10)
+        assert r == 0
+    }
+}
+
+test "missing eval does not trigger or change counters" {
+    let adj = AdjudicationState { resign_white: 0, resign_black: 0, draw: 0 }
+    let _ = step_adjudication(mut adj, 800, 10, .Some(900), 10)
+    let _ = step_adjudication(mut adj, 800, 10, .Some(900), 10)
+    let r = step_adjudication(mut adj, 800, 10, .None, 10)
+    assert r == 0 && adj.resign_white == 2 && adj.resign_black == 0 && adj.draw == 0
+}
+
+test "draw adjudication does not trigger before move 40 and fires after 8 low plies" {
+    let adj = AdjudicationState { resign_white: 0, resign_black: 0, draw: 0 }
+    for p in 0u64..80 {
+        let r = step_adjudication(mut adj, 800, 10, .Some(0), p)
+        assert r == 0
+    }
+    assert adj.draw == 0
+    for k in 0u64..7 {
+        let r = step_adjudication(mut adj, 800, 10, .Some(0), 80 + k)
+        assert r == 0
+    }
+    let fire = step_adjudication(mut adj, 800, 10, .Some(0), 87)
+    assert fire == 3 && adj.draw == 8
+    let disabled = AdjudicationState { resign_white: 0, resign_black: 0, draw: 0 }
+    for k in 0u64..12 {
+        let r = step_adjudication(mut disabled, 800, 0, .Some(0), 100 + k)
+        assert r == 0
+    }
+    let high = AdjudicationState { resign_white: 0, resign_black: 0, draw: 0 }
+    for k in 0u64..8 {
+        let r = step_adjudication(mut high, 800, 10, .Some(11), 100 + k)
+        assert r == 0 && high.draw == 0
+    }
+}
+
+
+test "a-book and opening flags parse with backward-compatible defaults" {
+    provide { std.sys.Stdio.Null } {
+        let legacy = parse_args(["arena", "--a", "A", "--b", "B"])
+        assert legacy.is_some()
+        let lo = legacy.unwrap_or(ArenaOptions {})
+        assert lo.book.is_empty() && lo.a_book == "none" && lo.opening == "book"
+
+        let old_book = parse_args(["arena", "--a", "A", "--b", "B", "--book", "openings.book"])
+        assert old_book.is_some()
+        let ob = old_book.unwrap_or(ArenaOptions {})
+        assert ob.book == "openings.book" && ob.a_book == "openings.book" && ob.opening == "book"
+
+        let embedded = parse_args(["arena", "--a", "A", "--b", "B", "--a-book", "embedded", "--opening", "startpos"])
+        assert embedded.is_some()
+        let em = embedded.unwrap_or(ArenaOptions {})
+        assert em.a_book == "embedded" && em.opening == "startpos" && em.book.is_empty()
+
+        let none = parse_args(["arena", "--a", "A", "--b", "B", "--a-book", "none"])
+        assert none.is_some()
+        assert none.unwrap_or(ArenaOptions {}).a_book == "none"
+
+        let file = parse_args(["arena", "--a", "A", "--b", "B", "--a-book=my.book", "--opening=startpos"])
+        assert file.is_some()
+        let fi = file.unwrap_or(ArenaOptions {})
+        assert fi.a_book == "my.book" && fi.opening == "startpos"
+
+        let mixed = parse_args(["arena", "--a", "A", "--b", "B", "--book", "gen.book", "--a-book", "embedded"])
+        assert mixed.is_some()
+        let mx = mixed.unwrap_or(ArenaOptions {})
+        assert mx.book == "gen.book" && mx.a_book == "embedded"
+
+        let bad = parse_args(["arena", "--a", "A", "--b", "B", "--opening", "random"])
+        assert bad.is_none()
+    }
+}
+
+test "startpos mode produces the initial position for every game" {
+    let t = hemorook.Tables.new()
+    let b = hemorook.Book.embedded(t, 1)
+    let opts = ArenaOptions {
+        a: "", b: "", games: 6, movetime: 100, book: "", a_book: "embedded", opening: "startpos",
+        seed: 3, max_moves: 200, resign_cp: 800, draw_cp: 10, concurrency: 1
+    }
+    let ops = match_openings(t, b, opts)
+    assert ops.len() == 6
+    for i in 0..ops.len() {
+        assert ops[i].plies == 0
+        assert ops[i].moves.len() == 0
+        assert ops[i].keys.len() == 1
+        assert opening_fen(ops[i].pos) == hemorook.START_FEN
+        assert ops[i].pos.stm == hemorook.WHITE
+    }
+}

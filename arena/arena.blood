@@ -1,0 +1,703 @@
+/// Engine-vs-engine arena. Plays UCI matches between two engine binaries, with openings
+/// drawn from the book and results from A's side.
+///
+///   novelty arena --a A --b B --games N [--movetime MS] [--book FILE] [--seed N] [--max-moves N]
+///       [--resign-cp N] [--draw-cp N] [--concurrency N]
+///       [--a-book embedded|none|FILE] [--opening book|startpos]
+namespace hemorook.arena
+
+pub struct ArenaOptions {
+    pub a: str = ""
+    pub b: str = ""
+    pub games: u64 = 100
+    pub movetime: u64 = 100
+    pub book: str = ""
+    pub a_book: str = ""
+    pub opening: str = "book"
+    pub seed: u64 = 1
+    pub max_moves: u64 = 200
+    pub resign_cp: u64 = 800
+    pub draw_cp: u64 = 10
+    pub concurrency: u64 = 1
+}
+
+priv struct Opening {
+    pub moves: Vec<str>
+    pub keys: Vec<u64>
+    pub pos: hemorook.Pos
+    pub plies: u64
+}
+
+pub struct GameReport {
+    pub code: u64
+    pub reason: str
+    pub plies: u64
+    pub a_white: bool
+    pub opening_plies: u64
+    pub eval: Option<i64>
+}
+
+@derive(Copy)
+priv struct AdjudicationState {
+    pub resign_white: u64
+    pub resign_black: u64
+    pub draw: u64
+}
+
+priv struct MatchStats {
+    pub total: [u64; 3]
+    pub white: [u64; 3]
+    pub black: [u64; 3]
+}
+
+priv struct MoveReply {
+    pub kind: u64
+    pub mv: str
+    pub eval: Option<i64>
+}
+
+enum ReadLine { Line(str), Eof, Timeout, Error }
+
+priv const MATE_BASE: i64 = 30000
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$s\n") ?? ()
+}
+
+@overflow(wrap)
+priv fn next_rng(mut x: u64) -> u64 {
+    x += 0x9E3779B97F4A7C15
+    let z = x
+    let a = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    let b = (a ^ (a >> 27)) * 0x94D049BB133111EB
+    b ^ (b >> 31)
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.split(" ") { if !x.is_empty() { out.push(x.clone()) } }
+    out
+}
+
+/// One opening per pair of games, deterministic from the seed and the book.
+priv fn make_openings(t: hemorook.Tables, book: hemorook.Book, seed: u64, pairs: u64) -> Vec<Opening> {
+    let rng = if seed == 0 { 1 } else { seed }
+    let start = hemorook.parse_fen(t, hemorook.START_FEN) catch {
+        hemorook.BadFen {} => hemorook.Pos.empty()
+    }
+    let out: Vec<Opening> = []
+    for _p in 0..pairs {
+        let target = 6 + next_rng(mut rng) % 7
+        let p = start
+        let moves: Vec<str> = []
+        let keys: Vec<u64> = [start.key]
+        let plies: u64 = 0
+        for _i in 0..target {
+            let list = book.lookup(t, p)
+            if list is .Some(opts) {
+                if opts.len() == 0 { break }
+                let pick = next_rng(mut rng) % opts.len()
+                let uci = opts[pick]
+                let m = hemorook.parse_move(t, p, uci)
+                if m == 0 { break }
+                hemorook.make_move(t, mut p, m)
+                moves.push(uci.clone())
+                keys.push(p.key)
+                plies += 1
+            } else {
+                break
+            }
+        }
+        out.push(Opening { moves: move moves, keys: move keys, pos: p, plies })
+    }
+    out
+}
+
+/// One initial-position opening per game for startpos mode.
+priv fn make_startpos_openings(t: hemorook.Tables, games: u64) -> Vec<Opening> {
+    let start = hemorook.parse_fen(t, hemorook.START_FEN) catch {
+        hemorook.BadFen {} => hemorook.Pos.empty()
+    }
+    let out: Vec<Opening> = []
+    for _g in 0..games {
+        out.push(Opening { moves: [], keys: [start.key], pos: start, plies: 0 })
+    }
+    out
+}
+
+/// Opening list for a match. It depends only on the seed, games and book, never on concurrency.
+priv fn match_openings(t: hemorook.Tables, book: hemorook.Book, opts: ArenaOptions) -> Vec<Opening> {
+    if opts.opening == "startpos" { return make_startpos_openings(t, opts.games) }
+    make_openings(t, book, opts.seed, opts.games / 2)
+}
+
+priv fn opening_fen(p: hemorook.Pos) -> str {
+    let base = hemorook.pos_fen(p)
+    "$base ${p.half} ${p.full}"
+}
+
+/// K vs K, K+minor vs K, and K+B vs K+B with both bishops on the same colour.
+priv fn insufficient_material(p: hemorook.Pos) -> bool {
+    if p.pt[hemorook.PAWN] != 0 || p.pt[hemorook.ROOK] != 0 || p.pt[hemorook.QUEEN] != 0 { return false }
+    let wn = p.pieces(hemorook.WHITE, hemorook.KNIGHT).popcount()
+    let wb = p.pieces(hemorook.WHITE, hemorook.BISHOP).popcount()
+    let bn = p.pieces(hemorook.BLACK, hemorook.KNIGHT).popcount()
+    let bb = p.pieces(hemorook.BLACK, hemorook.BISHOP).popcount()
+    let wm = wn + wb
+    let bm = bn + bb
+    if wm == 0 && bm == 0 { return true }
+    if wm == 1 && bm == 0 { return true }
+    if wm == 0 && bm == 1 { return true }
+    if wn == 0 && bn == 0 && wb == 1 && bb == 1 {
+        let ws = p.pieces(hemorook.WHITE, hemorook.BISHOP).trailing_zeros()
+        let bs = p.pieces(hemorook.BLACK, hemorook.BISHOP).trailing_zeros()
+        let wc = ((ws & 7) + (ws >> 3)) & 1
+        let bc = ((bs & 7) + (bs >> 3)) & 1
+        return wc == bc
+    }
+    false
+}
+
+priv fn repeated(key: u64, keys: Vec<u64>) -> bool {
+    let same: u64 = 0
+    for k in keys { if k == key { same += 1 } }
+    same >= 3
+}
+
+/// Small decimal integer parser that never fails or traps. `None` on anything else.
+priv fn parse_i64_safe(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let neg = s.starts_with("-")
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= s.len() || s.len() - start > 9 { return .None }
+    let v: i64 = 0
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    if neg { .Some(0 - v) } else { .Some(v) }
+}
+
+/// Extracts the side-to-move score from a UCI `info` line. Mate scores use `MATE_BASE + n`
+/// for positive mate and `-MATE_BASE + n` for negative mate.
+priv fn parse_info_score(line: str) -> Option<i64> {
+    if !line.starts_with("info") { return .None }
+    let ws = words(line)
+    let i: u64 = 0
+    while i + 2 < ws.len() {
+        if ws[i] == "score" {
+            let kind = ws[i + 1]
+            if kind == "cp" {
+                return parse_i64_safe(ws[i + 2])
+            }
+            if kind == "mate" {
+                if parse_i64_safe(ws[i + 2]) is .Some(n) {
+                    if n >= 0 { return .Some(MATE_BASE + n) }
+                    return .Some(0 - MATE_BASE + n)
+                }
+                return .None
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Converts a side-to-move score to White's perspective, the same rule as the analyzer.
+priv fn white_eval(raw: i64, white_to_move: bool) -> i64 {
+    if white_to_move { raw } else { 0 - raw }
+}
+
+/// Advances the resign and draw counters for one ply. Returns 0 none, 1 White wins,
+/// 2 Black wins, 3 draw. Missing eval never triggers and leaves counters unchanged.
+priv fn step_adjudication(mut st: AdjudicationState, resign_cp: u64, draw_cp: u64,
+    eval: Option<i64>, plies: u64) -> u64
+{
+    if eval is .None { return 0 }
+    let e = eval.unwrap_or(0)
+    if resign_cp != 0 {
+        let t = resign_cp.to_i64()
+        if e >= t {
+            st.resign_white += 1
+            st.resign_black = 0
+            if st.resign_white >= 4 { return 1 }
+        } else if e <= 0 - t {
+            st.resign_black += 1
+            st.resign_white = 0
+            if st.resign_black >= 4 { return 2 }
+        } else {
+            st.resign_white = 0
+            st.resign_black = 0
+        }
+    }
+    if draw_cp != 0 {
+        if plies >= 80 {
+            let dc = draw_cp.to_i64()
+            let ae = if e < 0 { 0 - e } else { e }
+            if ae <= dc {
+                st.draw += 1
+                if st.draw >= 8 { return 3 }
+            } else {
+                st.draw = 0
+            }
+        } else {
+            st.draw = 0
+        }
+    }
+    0
+}
+
+priv fn format_eval(v: i64) -> str {
+    if v >= MATE_BASE {
+        "mate +${v - MATE_BASE}"
+    } else if v <= 0 - MATE_BASE {
+        "mate -${0 - v - MATE_BASE}"
+    } else if v > 0 {
+        "+${v}cp"
+    } else {
+        "${v}cp"
+    }
+}
+
+priv fn read_line(mut c: std.sys.IoChild, mut buf: std.bytes.Bytes, deadline_ns: u64) -> ReadLine {
+    loop {
+        let n = buf.len()
+        for i in 0..n {
+            if buf.view_of()[i] == '\n' {
+                let s = std.bytes.to_str(buf.view_of()[0..i]) ?? ""
+                buf.consume(i + 1)
+                return .Line(s.trim())
+            }
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline_ns { return .Timeout }
+        let wait = deadline_ns - now
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let res = try { c.read_stdout_within(mut chunk, wait)? }
+        if res is .Ok(got) {
+            if got == 0 {
+                if buf.len() > 0 {
+                    let s = std.bytes.to_str(buf.view_of()) ?? ""
+                    buf.clear()
+                    return .Line(s.trim())
+                }
+                return .Eof
+            }
+            buf.push_bytes(chunk.view_of())
+        } else if res is .Err(err) {
+            if err.kind is .TimedOut { return .Timeout }
+            return .Error
+        }
+    }
+}
+
+priv fn send_line(mut c: std.sys.IoChild, s: str) -> bool {
+    let res = try { c.write_all(std.bytes.of_str("$s\n"))? }
+    res.is_ok()
+}
+
+/// 0 ok, 1 crash/EOF, 2 timeout.
+priv fn wait_for(mut c: std.sys.IoChild, mut buf: std.bytes.Bytes, token: str, timeout_ms: u64) -> u64 {
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000
+    loop {
+        let r = read_line(mut c, mut buf, deadline)
+        if r is .Line(s) {
+            if s == token { return 0 }
+        } else if r is .Eof {
+            return 1
+        } else if r is .Timeout {
+            return 2
+        } else {
+            return 1
+        }
+    }
+}
+
+/// 0 ok, 1 crash/EOF, 2 timeout.
+priv fn init_engine(mut c: std.sys.IoChild, mut buf: std.bytes.Bytes, is_a: bool, a_book: str) -> u64 {
+    if !send_line(mut c, "uci") { return 1 }
+    let r = wait_for(mut c, mut buf, "uciok", 5000)
+    if r != 0 { return r }
+    if is_a && a_book != "none" && !a_book.is_empty() {
+        if !send_line(mut c, "setoption name OwnBook value true") { return 1 }
+        if a_book != "embedded" {
+            if !send_line(mut c, "setoption name BookFile value $a_book") { return 1 }
+        }
+    } else {
+        if !send_line(mut c, "setoption name OwnBook value false") { return 1 }
+    }
+    if !send_line(mut c, "isready") { return 1 }
+    wait_for(mut c, mut buf, "readyok", 5000)
+}
+
+priv fn ask_move(mut c: std.sys.IoChild, mut buf: std.bytes.Bytes, history: Vec<str>,
+    movetime_ms: u64, white_to_move: bool) -> MoveReply
+{
+    let pos_cmd = "position fen ${hemorook.START_FEN}".clone()
+    if history.len() > 0 {
+        let joined = std.text.join(history, " ")
+        pos_cmd.push(" moves ")
+        pos_cmd.push(joined)
+    }
+    if !send_line(mut c, pos_cmd) {
+        return MoveReply { kind: 2, mv: "", eval: .None }
+    }
+    if !send_line(mut c, "go movetime $movetime_ms") {
+        return MoveReply { kind: 2, mv: "", eval: .None }
+    }
+    let deadline = std.perf.now_ns() + (movetime_ms + 5000) * 1000000
+    let last: Option<i64> = .None
+    loop {
+        let r = read_line(mut c, mut buf, deadline)
+        if r is .Line(s) {
+            if s.starts_with("bestmove") {
+                let ws = words(s)
+                let mv = if ws.len() >= 2 { ws[1].clone() } else { "" }
+                return MoveReply { kind: 0, mv, eval: last }
+            }
+            if s.starts_with("info") {
+                if parse_info_score(s) is .Some(raw) {
+                    last = .Some(white_eval(raw, white_to_move))
+                }
+            }
+        } else if r is .Timeout {
+            return MoveReply { kind: 1, mv: "", eval: .None }
+        } else {
+            return MoveReply { kind: 2, mv: "", eval: .None }
+        }
+    }
+}
+
+priv fn report(code: u64, reason: str, plies: u64, op_plies: u64, a_white: bool) -> GameReport {
+    GameReport { code, reason: reason.clone(), plies, a_white, opening_plies: op_plies, eval: .None }
+}
+
+priv fn report_eval(code: u64, reason: str, plies: u64, op_plies: u64, a_white: bool,
+    eval: Option<i64>) -> GameReport
+{
+    GameReport {
+        code, reason: reason.clone(), plies, a_white, opening_plies: op_plies, eval
+    }
+}
+
+/// Plays one game; the caller owns and closes the two engine processes.
+priv fn play_loop(t: hemorook.Tables, opts: ArenaOptions, op: Opening, a_white: bool,
+    mut ca: std.sys.IoChild, mut cb: std.sys.IoChild) -> GameReport
+{
+    let ba = std.bytes.Bytes.new()
+    let bb = std.bytes.Bytes.new()
+    let ia = init_engine(mut ca, mut ba, true, opts.a_book)
+    if ia != 0 {
+        return report(0, if ia == 1 { "crash (engine A)" } else { "timeout (engine A)" }, 0, op.plies, a_white)
+    }
+    let ib = init_engine(mut cb, mut bb, false, opts.a_book)
+    if ib != 0 {
+        return report(2, if ib == 1 { "crash (engine B)" } else { "timeout (engine B)" }, 0, op.plies, a_white)
+    }
+    let p = op.pos
+    let keys = op.keys.clone()
+    let history = op.moves.clone()
+    let plies = op.plies
+    let adj = AdjudicationState { resign_white: 0, resign_black: 0, draw: 0 }
+    loop {
+        let mover_is_a = (p.stm == hemorook.WHITE) == a_white
+        let reply = if mover_is_a {
+            ask_move(mut ca, mut ba, history, opts.movetime, p.stm == hemorook.WHITE)
+        } else {
+            ask_move(mut cb, mut bb, history, opts.movetime, p.stm == hemorook.WHITE)
+        }
+        let uci = ""
+        let last_eval: Option<i64> = .None
+        if reply.kind == 2 {
+            let who = if mover_is_a { "engine A" } else { "engine B" }
+            return report(if mover_is_a { 0 } else { 2 }, "crash ($who)", plies, op.plies, a_white)
+        } else if reply.kind == 1 {
+            let who = if mover_is_a { "engine A" } else { "engine B" }
+            return report(if mover_is_a { 0 } else { 2 }, "timeout ($who)", plies, op.plies, a_white)
+        } else {
+            uci = reply.mv.clone()
+            last_eval = reply.eval
+        }
+        let m = hemorook.parse_move(t, p, uci)
+        if m == 0 {
+            let who = if mover_is_a { "engine A" } else { "engine B" }
+            return report(if mover_is_a { 0 } else { 2 }, "illegal move ($who: $uci)", plies, op.plies, a_white)
+        }
+        hemorook.make_move(t, mut p, m)
+        keys.push(p.key)
+        history.push(uci.clone())
+        plies += 1
+        if !hemorook.has_legal(t, p) {
+            if p.checkers != 0 {
+                return report(if mover_is_a { 2 } else { 0 }, "checkmate", plies, op.plies, a_white)
+            }
+            return report(1, "stalemate", plies, op.plies, a_white)
+        }
+        if insufficient_material(p) {
+            return report(1, "draw (insufficient material)", plies, op.plies, a_white)
+        }
+        if p.half >= 100 {
+            return report(1, "draw (fifty-move rule)", plies, op.plies, a_white)
+        }
+        if repeated(p.key, keys) {
+            return report(1, "draw (threefold repetition)", plies, op.plies, a_white)
+        }
+        if plies > opts.max_moves * 2 {
+            return report(1, "max moves", plies, op.plies, a_white)
+        }
+        let a = step_adjudication(mut adj, opts.resign_cp, opts.draw_cp, last_eval, plies)
+        if a == 1 || a == 2 {
+            let code = if a == 1 {
+                if a_white { 2 } else { 0 }
+            } else {
+                if a_white { 0 } else { 2 }
+            }
+            let ev = last_eval.unwrap_or(0)
+            return report_eval(code, "adjudication (resign)", plies, op.plies, a_white, .Some(ev))
+        }
+        if a == 3 {
+            let ev = last_eval.unwrap_or(0)
+            return report_eval(1, "adjudication (draw)", plies, op.plies, a_white, .Some(ev))
+        }
+    }
+}
+
+priv fn play_game(t: hemorook.Tables, opts: ArenaOptions, op: Opening, a_white: bool) -> GameReport needs { std.sys.Process } {
+    let sa = std.sys.SpawnOptions.piped()
+    sa.stderr = std.sys.Stream.Null
+    let sb = std.sys.SpawnOptions.piped()
+    sb.stderr = std.sys.Stream.Null
+    let .Ok(ca) = try { std.sys.spawn_io(std.sys.command(opts.a), sa)? } else {
+        return report(0, "crash (engine A could not start)", 0, op.plies, a_white)
+    }
+    let .Ok(cb) = try { std.sys.spawn_io(std.sys.command(opts.b), sb)? } else {
+        std.sys.IoChild.abort(move ca)
+        return report(2, "crash (engine B could not start)", 0, op.plies, a_white)
+    }
+    let r = play_loop(t, opts, op, a_white, mut ca, mut cb)
+    std.sys.IoChild.abort(move ca)
+    std.sys.IoChild.abort(move cb)
+    r
+}
+
+priv fn add_report(mut s: MatchStats, r: GameReport) {
+    s.total[r.code] += 1
+    if r.a_white { s.white[r.code] += 1 } else { s.black[r.code] += 1 }
+}
+
+priv fn game_line(game_no: u64, r: GameReport) -> str {
+    let res = if r.code == 2 { "A wins" } else if r.code == 0 { "B wins" } else { "draw" }
+    let line = "game $game_no: opening ${r.opening_plies} plies, $res, reason ${r.reason}, moves ${r.plies}"
+    if r.eval is .Some(ev) {
+        let es = format_eval(ev)
+        line.push(", eval ")
+        line.push(es)
+    }
+    line
+}
+
+priv fn fmt_pct(frac: f64) -> str {
+    let hundredths = (frac * 10000.0 + 0.5).to_u64()
+    let whole = hundredths / 100
+    let part = hundredths % 100
+    if part < 10 { "$whole.0$part" } else { "$whole.$part" }
+}
+
+priv fn fmt_elo(x: f64) -> str {
+    let neg = x < 0.0
+    let a = if neg { 0.0 - x } else { x }
+    let tenths = (a * 10.0 + 0.5).to_u64()
+    let body = "${tenths / 10}.${tenths % 10}"
+    if neg { "-$body" } else { "+$body" }
+}
+
+priv fn fmt_mag(x: f64) -> str {
+    let tenths = (x * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn fmt_ms(ms: u64) -> str {
+    let hundredths = (ms + 5) / 10
+    let whole = hundredths / 100
+    let part = hundredths % 100
+    if part < 10 { "$whole.0$part s" } else { "$whole.$part s" }
+}
+
+priv fn parse_args(args: Vec<str>) -> Option<ArenaOptions> needs { std.sys.Stdio } {
+    let o = ArenaOptions {
+        a: "", b: "", games: 100, movetime: 100, book: "", a_book: "", opening: "book",
+        seed: 1, max_moves: 200, resign_cp: 800, draw_cp: 10, concurrency: 1
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "arena" { i += 1; continue }
+        if a == "--a" || a == "--b" || a == "--games" || a == "--movetime" || a == "--book"
+            || a == "--a-book" || a == "--opening"
+            || a == "--seed" || a == "--max-moves" || a == "--resign-cp" || a == "--draw-cp"
+            || a == "--concurrency" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("arena: $a needs a value")
+                return .None
+            }
+            let v = args[i + 1].clone()
+            if a == "--a" { o.a = v.clone() }
+            else if a == "--b" { o.b = v.clone() }
+            else if a == "--book" { o.book = v.clone() }
+            else if a == "--a-book" { o.a_book = v.clone() }
+            else if a == "--opening" { o.opening = v.clone() }
+            else if a == "--games" { o.games = std.num.parse_u64(v) ?? 100 }
+            else if a == "--movetime" { o.movetime = std.num.parse_u64(v) ?? 100 }
+            else if a == "--seed" { o.seed = std.num.parse_u64(v) ?? 1 }
+            else if a == "--resign-cp" { o.resign_cp = std.num.parse_u64(v) ?? 800 }
+            else if a == "--draw-cp" { o.draw_cp = std.num.parse_u64(v) ?? 10 }
+            else if a == "--concurrency" { o.concurrency = std.num.parse_u64(v) ?? 1 }
+            else { o.max_moves = std.num.parse_u64(v) ?? 200 }
+            i += 2
+            continue
+        }
+        if a.starts_with("--games=") { o.games = std.num.parse_u64(a[8..]) ?? 100; i += 1; continue }
+        if a.starts_with("--movetime=") { o.movetime = std.num.parse_u64(a[11..]) ?? 100; i += 1; continue }
+        if a.starts_with("--book=") { o.book = a[7..].clone(); i += 1; continue }
+        if a.starts_with("--a-book=") { o.a_book = a[9..].clone(); i += 1; continue }
+        if a.starts_with("--opening=") { o.opening = a[10..].clone(); i += 1; continue }
+        if a.starts_with("--seed=") { o.seed = std.num.parse_u64(a[7..]) ?? 1; i += 1; continue }
+        if a.starts_with("--max-moves=") { o.max_moves = std.num.parse_u64(a[12..]) ?? 200; i += 1; continue }
+        if a.starts_with("--resign-cp=") { o.resign_cp = std.num.parse_u64(a[12..]) ?? 800; i += 1; continue }
+        if a.starts_with("--draw-cp=") { o.draw_cp = std.num.parse_u64(a[10..]) ?? 10; i += 1; continue }
+        if a.starts_with("--concurrency=") { o.concurrency = std.num.parse_u64(a[14..]) ?? 1; i += 1; continue }
+        std.sys.Stdio.eprintln("arena: unknown argument $a")
+        return .None
+    }
+    if o.a.is_empty() || o.b.is_empty() {
+        std.sys.Stdio.eprintln("arena: --a and --b are required")
+        return .None
+    }
+    if o.games == 0 || o.games % 2 != 0 {
+        std.sys.Stdio.eprintln("arena: --games must be a positive even number")
+        return .None
+    }
+    if o.opening != "book" && o.opening != "startpos" {
+        std.sys.Stdio.eprintln("arena: --opening must be book or startpos")
+        return .None
+    }
+    if o.a_book.is_empty() {
+        if o.book.is_empty() { o.a_book = "none" } else { o.a_book = o.book.clone() }
+    }
+    if o.movetime == 0 { o.movetime = 1 }
+    if o.max_moves == 0 { o.max_moves = 1 }
+    if o.concurrency == 0 { o.concurrency = 1 }
+    .Some(o)
+}
+
+pub fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let parsed = parse_args(args)
+    if parsed is .None { return }
+    let opts = parsed.unwrap_or(ArenaOptions {
+        a: "", b: "", games: 100, movetime: 100, book: "", a_book: "none", opening: "book",
+        seed: 1, max_moves: 200, resign_cp: 800, draw_cp: 10, concurrency: 1
+    })
+    let t = hemorook.Tables.new()
+    let book = if opts.book.is_empty() {
+        hemorook.Book.embedded(t, opts.seed)
+    } else {
+        hemorook.Book.load(t, opts.book, opts.seed)
+    }
+    let pairs = opts.games / 2
+    let effective: u64 = if opts.concurrency < pairs { opts.concurrency } else { pairs }
+    let openings = match_openings(t, book, opts)
+    say("Arena: A=${opts.a} B=${opts.b} games=${opts.games} movetime=${opts.movetime} seed=${opts.seed} max-moves=${opts.max_moves} resign-cp=${opts.resign_cp} draw-cp=${opts.draw_cp} concurrency=${opts.concurrency} a-book=${opts.a_book} opening=${opts.opening}")
+    if opts.opening == "startpos" {
+        say("Opening generator: startpos (initial position every game, no opening pairing)")
+    } else if opts.book.is_empty() {
+        say("Book: embedded opening generator")
+    } else {
+        say("Book: ${opts.book} for opening generator")
+    }
+    let a_book_desc = if opts.a_book == "none" || opts.a_book.is_empty() {
+        "OwnBook false"
+    } else if opts.a_book == "embedded" {
+        "OwnBook true (embedded, no BookFile)"
+    } else {
+        "OwnBook true, BookFile ${opts.a_book}"
+    }
+    say("A book: $a_book_desc; B book: OwnBook false")
+    say("Adjudication: the arena detects checkmate, stalemate, insufficient material, the fifty-move rule, threefold repetition and max moves itself.")
+    if opts.concurrency > 1 {
+        say("Warning: concurrency ${opts.concurrency} > 1: parallel games share CPU, so engines effectively think slower per move.")
+    }
+    if effective != opts.concurrency {
+        say("Concurrency capped to $effective (number of game pairs).")
+    }
+    if opts.opening != "startpos" {
+        for i in 0..pairs {
+            say("opening ${i + 1}: plies ${openings[i].plies}, fen ${opening_fen(openings[i].pos)}")
+        }
+    }
+    let t0 = std.perf.now_ns()
+    let stats = MatchStats { total: [0; 3], white: [0; 3], black: [0; 3] }
+    if effective <= 1 {
+        for g in 0..opts.games {
+            let op = if opts.opening == "startpos" { openings[g] } else { openings[g / 2] }
+            let a_white = g % 2 == 0
+            let r = play_game(t, opts, op, a_white)
+            add_report(mut stats, r)
+            say(game_line(g + 1, r))
+        }
+    } else {
+        let shared = std.sync.Shared.new_mutex(MatchStats { total: [0; 3], white: [0; 3], black: [0; 3] })
+        std.tasks.for_n_unordered(opts.games, effective, { g =>
+            let op = if opts.opening == "startpos" { openings[g] } else { openings[g / 2] }
+            let a_white = g % 2 == 0
+            let r = play_game(t, opts, op, a_white)
+            let line = game_line(g + 1, r)
+            let s = shared.share()
+            std.sync.Shared.with_mutex(s, { mut st =>
+                add_report(mut st, r)
+                say(line)
+            })
+            std.sync.Shared.release_mutex(move s)
+        })
+        let s = shared.share()
+        std.sync.Shared.with_mutex(s, { st =>
+            stats.total = st.total
+            stats.white = st.white
+            stats.black = st.black
+        })
+        std.sync.Shared.release_mutex(move s)
+        std.sync.Shared.release_mutex(move shared)
+    }
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1000000
+    let wins = stats.total[2]
+    let draws = stats.total[1]
+    let losses = stats.total[0]
+    let score = (wins.to_f64() + 0.5 * draws.to_f64()) / opts.games.to_f64()
+    say("Result from A's side: $wins wins, $draws draws, $losses losses")
+    say("Score: ${fmt_pct(score)}% ($wins / $draws / $losses in ${opts.games} games)")
+    let dw = (stats.white[2].to_f64() + 0.5 * stats.white[1].to_f64()) / (opts.games / 2).to_f64()
+    let db = (stats.black[2].to_f64() + 0.5 * stats.black[1].to_f64()) / (opts.games / 2).to_f64()
+    say("A as White: ${stats.white[2]} wins, ${stats.white[1]} draws, ${stats.white[0]} losses, score ${fmt_pct(dw)}%")
+    say("A as Black: ${stats.black[2]} wins, ${stats.black[1]} draws, ${stats.black[0]} losses, score ${fmt_pct(db)}%")
+    if score <= 0.0 {
+        say("Elo difference: -inf (A lost every game; more games are needed)")
+    } else if score >= 1.0 {
+        say("Elo difference: +inf (A won every game; more games are needed)")
+    } else {
+        let elo = 0.0 - 400.0 * std.f64.log10(1.0 / score - 1.0)
+        say("Elo difference: ${fmt_elo(elo)} (formula: -400 * log10(1/score - 1))")
+        let draw_rate = draws.to_f64() / opts.games.to_f64()
+        let p = score
+        let var_p = p * (1.0 - p) - draw_rate / 4.0
+        if var_p <= 0.0 {
+            say("95% error margin: 0.0 Elo (all games drawn)")
+        } else {
+            let se_elo = (400.0 / std.f64.ln(10.0)) * std.f64.sqrt(var_p)
+                / (std.f64.sqrt(opts.games.to_f64()) * p * (1.0 - p))
+            say("95% error margin: +/- ${fmt_mag(1.96 * se_elo)} Elo")
+            say("  Formula: Elo = -400*log10(1/p-1); Var(p) = (p*(1-p) - draw_rate/4)/N;")
+            say("  margin = 1.96 * (400/ln(10)) * sqrt(Var(p)) / (p*(1-p)). Delta-method approximation.")
+        }
+    }
+    say("Wall time: ${elapsed_ms} ms (${fmt_ms(elapsed_ms)})")
+}
