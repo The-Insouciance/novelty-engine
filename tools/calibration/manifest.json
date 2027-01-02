@@ -1,0 +1,114 @@
+{
+  "source": {
+    "url": "https://database.lichess.org/lichess_db_eval.jsonl.zst",
+    "contentLength": 22553228074,
+    "lastModified": "Wed, 02 Dec 2026 07:05:46 GMT",
+    "etag": "\"6b0fc34a-54046f32a\"",
+    "retrievedAt": "2026-12-31T20:43:26.300Z"
+  },
+  "sampling": {
+    "seed": 20261232,
+    "total": 5000,
+    "streamLimit": 4000000,
+    "positionsRead": 4000000,
+    "linesRead": 4000000,
+    "fitShare": 0.8,
+    "bins": [
+      {
+        "id": "[-1000,-600)",
+        "lo": -1000,
+        "hi": -600,
+        "weight": 0.05,
+        "quota": 250,
+        "seen": 79303,
+        "selected": 250
+      },
+      {
+        "id": "[-600,-300)",
+        "lo": -600,
+        "hi": -300,
+        "weight": 0.1,
+        "quota": 500,
+        "seen": 190173,
+        "selected": 500
+      },
+      {
+        "id": "[-300,-150)",
+        "lo": -300,
+        "hi": -150,
+        "weight": 0.15,
+        "quota": 750,
+        "seen": 133374,
+        "selected": 750
+      },
+      {
+        "id": "[-150,0)",
+        "lo": -150,
+        "hi": 0,
+        "weight": 0.2,
+        "quota": 1000,
+        "seen": 682507,
+        "selected": 1000
+      },
+      {
+        "id": "[0,150)",
+        "lo": 0,
+        "hi": 150,
+        "weight": 0.2,
+        "quota": 1000,
+        "seen": 1571916,
+        "selected": 1000
+      },
+      {
+        "id": "[150,300)",
+        "lo": 150,
+        "hi": 300,
+        "weight": 0.15,
+        "quota": 750,
+        "seen": 225090,
+        "selected": 750
+      },
+      {
+        "id": "[300,600)",
+        "lo": 300,
+        "hi": 600,
+        "weight": 0.1,
+        "quota": 500,
+        "seen": 289501,
+        "selected": 500
+      },
+      {
+        "id": "[600,1000]",
+        "lo": 600,
+        "hi": 1001,
+        "weight": 0.05,
+        "quota": 250,
+        "seen": 121740,
+        "selected": 250
+      }
+    ],
+    "filters": [
+      "one position per JSON line; first PV of the deepest eval (max depth, tie max knodes)",
+      "cp present and no mate score",
+      "|Stockfish cp| <= 1000",
+      "valid FEN; 4-field database FEN normalized by appending 0 1",
+      "stratified reservoir per Stockfish cp bin; excluded earlier pilot FENs"
+    ],
+    "excludedPilot": 500,
+    "skipped": {
+      "malformed": 0,
+      "excluded": 500,
+      "mateOrNoCp": 619763,
+      "outOfRange": 86133,
+      "badFen": 0
+    },
+    "output": {
+      "file": "tools/calibration/data/main.jsonl",
+      "sha256": "467c0374f899b98f27249b11b27714bbd3ca93df800c23353dfb58876dc1b5d5",
+      "rows": 5000,
+      "fit": 4000,
+      "holdout": 1000
+    },
+    "elapsedSeconds": 91.3
+  }
+}
