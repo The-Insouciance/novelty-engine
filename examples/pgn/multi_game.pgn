@@ -1,0 +1,81 @@
+[Event "Ruy Lopez main line"]
+[Site "Test"]
+[Date "2027.01.01"]
+[Round "1"]
+[White "Player A"]
+[Black "Player B"]
+[WhiteElo "2600"]
+[BlackElo "2550"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 O-O 8. c3 d6 9. h3 Nb8 10. d4 1-0
+
+[Event "Ruy Lopez draw"]
+[Site "Test"]
+[Date "2027.01.01"]
+[Round "2"]
+[White "Player C"]
+[Black "Player D"]
+[WhiteElo "2450"]
+[BlackElo "2430"]
+[Result "1/2-1/2"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 O-O 8. c3 d6 9. h3 Nb8 10. d4 1/2-1/2
+
+[Event "Berlin Defense"]
+[Site "Test"]
+[Date "2027.01.01"]
+[Round "3"]
+[White "Player E"]
+[Black "Player F"]
+[WhiteElo "2500"]
+[BlackElo "2510"]
+[Result "0-1"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6 4. O-O Nxe4 5. d4 Nd6 0-1
+
+[Event "Malformed game"]
+[Site "Test"]
+[Date "2027.01.01"]
+[Round "4"]
+[White "Player X"]
+[Black "Player Y"]
+[Result "1-0"]
+
+1. e4 e5 2. Qxd5 1-0
+
+[Event "Sicilian Defense"]
+[Site "Test"]
+[Date "2027.01.01"]
+[Round "5"]
+[White "Player G"]
+[Black "Player H"]
+[WhiteElo "2300"]
+[BlackElo "2350"]
+[Result "1-0"]
+
+1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 1-0
+
+[Event "Low rated game"]
+[Site "Test"]
+[Date "2027.01.01"]
+[Round "6"]
+[White "Player I"]
+[Black "Player J"]
+[WhiteElo "1100"]
+[BlackElo "1200"]
+[Result "1-0"]
+
+1. d4 d5 2. c4 e6 1-0
+
+[Event "Ruy Lopez after malformed"]
+[Site "Test"]
+[Date "2027.01.01"]
+[Round "7"]
+[White "Player K"]
+[Black "Player L"]
+[WhiteElo "2550"]
+[BlackElo "2520"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 O-O 8. c3 d6 9. h3 Nb8 10. d4 1-0

@@ -1,0 +1,521 @@
+/// PGN parsing: headers, main-line SAN tokenizer, and resolution against legal moves.
+namespace hemorook.pgn
+
+pub struct Headers {
+    pub event: str
+    pub white: str
+    pub black: str
+    pub result: str
+    pub fen: Option<str>
+    pub white_elo: Option<str>
+    pub black_elo: Option<str>
+}
+
+/// A parsed game: the headers and the main line in UCI notation.
+pub struct Game {
+    pub headers: Headers
+    pub moves: Vec<str>
+}
+
+pub struct PgnError {
+    pub move_no: u64
+    pub side: str
+    pub san: str
+    pub fen: str
+    pub reason: str
+}
+
+pub fn PgnError.message(e: PgnError) -> str {
+    if e.move_no == 0 {
+        "bad FEN: ${e.fen}"
+    } else {
+        "illegal move at move ${e.move_no} (${e.side}): ${e.san} - ${e.reason} in ${e.fen}"
+    }
+}
+
+/// Full FEN with the half-move and full-move counters.
+pub fn full_fen(p: hemorook.Pos) -> str {
+    let base = hemorook.pos_fen(p)
+    let b = std.bytes.Bytes.new()
+    b.push_str(base)
+    b.push_byte(' ')
+    b.push_u64(p.half)
+    b.push_byte(' ')
+    b.push_u64(p.full)
+    b.to_str() ?? base
+}
+
+priv fn parse_header(line: str) -> Option<(str, str)> {
+    if !line.starts_with("[") { return .None }
+    let n = line.len()
+    let q1: u64 = n
+    let q2: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if line.byte(i) == '"' {
+            if q1 == n { q1 = i } else { q2 = i; break }
+        }
+        i += 1
+    }
+    if q1 == n || q2 == n { return .None }
+    let mut_end: u64 = q1
+    let k: u64 = 1
+    while k < q1 {
+        let c = line.byte(k)
+        if c == ' ' || c == '\t' || c == ']' { mut_end = k; break }
+        k += 1
+    }
+    let key = line[1..mut_end].trim().clone()
+    let value = line[q1 + 1..q2].clone()
+    .Some((key, value))
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn is_delim(c: u8) -> bool {
+    is_space(c) || c == '{' || c == '}' || c == ';' || c == '(' || c == ')' || c == '$'
+}
+
+/// Skips one parenthesised variation starting at `at` (which points at '('), honouring nested
+/// parentheses and comments inside it. Returns the index past the closing ')'.
+priv fn skip_variation(mt: str, at: u64) -> u64 {
+    let n = mt.len()
+    let i = at
+    let depth: u64 = 0
+    while i < n {
+        let c = mt.byte(i)
+        if c == '{' {
+            i += 1
+            while i < n && mt.byte(i) != '}' { i += 1 }
+            if i < n { i += 1 }
+            continue
+        }
+        if c == ';' {
+            while i < n && mt.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '(' { depth += 1; i += 1; continue }
+        if c == ')' {
+            depth -= 1
+            i += 1
+            if depth == 0 { return i }
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
+/// Strips move numbers, annotations and check/mate marks; returns `.None` for move-number-only
+/// tokens and results.
+priv fn clean_token(raw: str) -> Option<str> {
+    if raw == "1-0" || raw == "0-1" || raw == "1/2-1/2" || raw == "*" { return .None }
+    let n = raw.len()
+    let a: u64 = 0
+    while a < n {
+        let c = raw.byte(a)
+        if (c >= '0' && c <= '9') || c == '.' { a += 1 } else { break }
+    }
+    let b = n
+    while b > a {
+        let c = raw.byte(b - 1)
+        if c == '+' || c == '#' || c == '!' || c == '?' { b -= 1 } else { break }
+    }
+    if a >= b { return .None }
+    .Some(raw[a..b].clone())
+}
+
+/// Extracts the main-line SAN tokens from movetext, skipping comments, NAGs and variations.
+priv fn collect_san(mt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = mt.len()
+    let i: u64 = 0
+    while i < n {
+        let c = mt.byte(i)
+        if is_space(c) { i += 1; continue }
+        if c == ';' {
+            while i < n && mt.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '{' {
+            i += 1
+            while i < n && mt.byte(i) != '}' { i += 1 }
+            if i < n { i += 1 }
+            continue
+        }
+        if c == '(' { i = skip_variation(mt, i); continue }
+        if c == ')' { i += 1; continue }
+        if c == '}' { i += 1; continue }
+        if c == '$' {
+            i += 1
+            while i < n && mt.byte(i) >= '0' && mt.byte(i) <= '9' { i += 1 }
+            continue
+        }
+        let start = i
+        while i < n && !is_delim(mt.byte(i)) { i += 1 }
+        let raw = mt[start..i]
+        if clean_token(raw) is .Some(tok) { out.push(tok) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct San {
+    pub castle_kind: u64
+    pub piece: u64
+    pub to: u64
+    pub from_file: u64
+    pub from_rank: u64
+    pub capture: bool
+    pub promo: u64
+}
+
+priv fn piece_from(c: u8) -> u64 {
+    if c == 'N' { 1 }
+    else if c == 'B' { 2 }
+    else if c == 'R' { 3 }
+    else if c == 'Q' { 4 }
+    else if c == 'K' { 5 }
+    else { 0 }
+}
+
+priv fn promo_from(c: u8) -> u64 {
+    if c == 'N' || c == 'n' { 1 }
+    else if c == 'B' || c == 'b' { 2 }
+    else if c == 'R' || c == 'r' { 3 }
+    else if c == 'Q' || c == 'q' { 4 }
+    else { 0 }
+}
+
+/// Parses one SAN move into piece, destination, disambiguation, capture and promotion fields.
+priv fn parse_san(s: str) -> Option<San> {
+    let n = s.len()
+    if n == 0 { return .None }
+    if s == "O-O" || s == "0-0" {
+        return .Some(San { castle_kind: 1, piece: 5, to: 0, from_file: 8, from_rank: 8, capture: false, promo: 0 })
+    }
+    if s == "O-O-O" || s == "0-0-0" {
+        return .Some(San { castle_kind: 2, piece: 5, to: 0, from_file: 8, from_rank: 8, capture: false, promo: 0 })
+    }
+    let piece: u64 = piece_from(s.byte(0))
+    let i: u64 = if piece != 0 { 1 } else { 0 }
+    let end = n
+    let promo: u64 = 0
+    if end >= 3 {
+        let pv = promo_from(s.byte(end - 1))
+        if pv != 0 {
+            promo = pv
+            end -= 1
+            if end > i && s.byte(end - 1) == '=' { end -= 1 }
+        }
+    }
+    if end < i + 2 { return .None }
+    let fbyte = s.byte(end - 2)
+    let rbyte = s.byte(end - 1)
+    if fbyte < 'a' || fbyte > 'h' || rbyte < '1' || rbyte > '8' { return .None }
+    let to = (fbyte - 'a').to_u64() + (rbyte - '1').to_u64() * 8
+    let from_file: u64 = 8
+    let from_rank: u64 = 8
+    let capture = false
+    let k = i
+    while k < end - 2 {
+        let c = s.byte(k)
+        if c == 'x' {
+            capture = true
+        } else if c >= 'a' && c <= 'h' {
+            if from_file != 8 { return .None }
+            from_file = (c - 'a').to_u64()
+        } else if c >= '1' && c <= '8' {
+            if from_rank != 8 { return .None }
+            from_rank = (c - '1').to_u64()
+        } else {
+            return .None
+        }
+        k += 1
+    }
+    .Some(San { castle_kind: 0, piece, to, from_file, from_rank, capture, promo })
+}
+
+priv fn san_matches(p: hemorook.Pos, m: u64, sp: San) -> bool {
+    let flag = hemorook.m_flag(m)
+    if sp.castle_kind != 0 {
+        if flag != hemorook.F_CASTLE { return false }
+        let tofile = hemorook.m_to(m) & 7
+        if sp.castle_kind == 1 { return tofile == 6 }
+        return tofile == 2
+    }
+    if flag == hemorook.F_CASTLE { return false }
+    let from = hemorook.m_from(m)
+    let pt = p.at(from) % 6
+    if pt != sp.piece { return false }
+    if hemorook.m_to(m) != sp.to { return false }
+    if hemorook.is_capture(m) != sp.capture { return false }
+    if sp.promo == 0 {
+        if hemorook.is_promo(m) { return false }
+    } else {
+        if !hemorook.is_promo(m) { return false }
+        if hemorook.promo_type(m) != sp.promo { return false }
+    }
+    if sp.from_file != 8 && (from & 7) != sp.from_file { return false }
+    if sp.from_rank != 8 && (from >> 3) != sp.from_rank { return false }
+    true
+}
+
+/// Matches SAN against the legal moves of p. Returns the move and the number of matches:
+/// 1 means resolved, 0 illegal, more than 1 ambiguous.
+priv fn resolve_san(t: hemorook.Tables, p: hemorook.Pos, san: str) -> (u64, u64) {
+    let sp = match parse_san(san) {
+        .Some(x) => x,
+        .None => { return (0, 0) }
+    }
+    let buf: [u32; 256] = [0; 256]
+    let n = hemorook.gen_moves(t, p, mut buf, 0, true, true)
+    let found: u64 = 0
+    let count: u64 = 0
+    for i in 0..n {
+        let m = buf[i].to_u64()
+        if san_matches(p, m, sp) {
+            found = m
+            count += 1
+        }
+    }
+    (found, count)
+}
+
+/// Generates SAN for a legal move, with disambiguation and check/mate marks.
+pub fn move_san(t: hemorook.Tables, p: hemorook.Pos, m: u64) -> str {
+    let base = ""
+    let flag = hemorook.m_flag(m)
+    if flag == hemorook.F_CASTLE {
+        let tofile = hemorook.m_to(m) & 7
+        if tofile == 6 { base = "O-O" } else { base = "O-O-O" }
+    } else {
+        let from = hemorook.m_from(m)
+        let to = hemorook.m_to(m)
+        let pt = p.at(from) % 6
+        let b = std.bytes.Bytes.new()
+        if pt != 0 {
+            b.push_byte("PNBRQK".byte(pt))
+            let buf: [u32; 256] = [0; 256]
+            let n = hemorook.gen_moves(t, p, mut buf, 0, true, true)
+            let others = false
+            let same_file = false
+            let same_rank = false
+            for i in 0..n {
+                let o = buf[i].to_u64()
+                if o == m { continue }
+                if hemorook.m_flag(o) == hemorook.F_CASTLE { continue }
+                if hemorook.m_to(o) != to { continue }
+                if p.at(hemorook.m_from(o)) % 6 != pt { continue }
+                others = true
+                if (hemorook.m_from(o) & 7) == (from & 7) { same_file = true }
+                if (hemorook.m_from(o) >> 3) == (from >> 3) { same_rank = true }
+            }
+            if others {
+                if !same_file {
+                    b.push_byte((from & 7).to_u8() + 'a')
+                } else if !same_rank {
+                    b.push_byte((from >> 3).to_u8() + '1')
+                } else {
+                    b.push_byte((from & 7).to_u8() + 'a')
+                    b.push_byte((from >> 3).to_u8() + '1')
+                }
+            }
+        } else if hemorook.is_capture(m) {
+            b.push_byte((from & 7).to_u8() + 'a')
+        }
+        if hemorook.is_capture(m) { b.push_byte('x') }
+        b.push_byte((to & 7).to_u8() + 'a')
+        b.push_byte((to >> 3).to_u8() + '1')
+        if hemorook.is_promo(m) {
+            b.push_byte('=')
+            b.push_byte("NBRQ".byte(hemorook.promo_type(m) - 1))
+        }
+        base = b.to_str() ?? ""
+    }
+    let after = p
+    hemorook.make_move(t, mut after, m)
+    if after.checkers != 0 {
+        if hemorook.has_legal(t, after) { base.push("+") } else { base.push("#") }
+    }
+    base
+}
+
+/// Parses a PGN game: headers, and the main line resolved to UCI moves. Fails on a bad FEN or
+/// on the first illegal or ambiguous SAN move, with its move number, SAN and position FEN.
+pub fn parse_pgn(t: hemorook.Tables, text: str) -> Game fails { PgnError } {
+    let event = ""
+    let white = ""
+    let black = ""
+    let result = "*"
+    let fen_hdr: Option<str> = .None
+    let white_elo: Option<str> = .None
+    let black_elo: Option<str> = .None
+    let mt = std.bytes.Bytes.new()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            if parse_header(line) is .Some(h) {
+                let key = h.0
+                let val = h.1
+                if key == "Event" { event = val.clone() }
+                else if key == "White" { white = val.clone() }
+                else if key == "Black" { black = val.clone() }
+                else if key == "Result" { result = val.clone() }
+                else if key == "FEN" { fen_hdr = .Some(val.clone()) }
+                else if key == "WhiteElo" { white_elo = .Some(val.clone()) }
+                else if key == "BlackElo" { black_elo = .Some(val.clone()) }
+                continue
+            }
+        }
+        if mt.len() > 0 { mt.push_byte('\n') }
+        mt.push_str(raw)
+    }
+    let start_fen = if fen_hdr is .Some(f) { f.clone() } else { hemorook.START_FEN.clone() }
+    let bad = false
+    let p = hemorook.parse_fen(t, start_fen) catch {
+        hemorook.BadFen {} => {
+            bad = true
+            hemorook.Pos.empty()
+        }
+    }
+    if bad {
+        fail PgnError { move_no: 0, side: "", san: "", fen: start_fen.clone(), reason: "bad FEN" }
+    }
+    let mt_str = mt.to_str() ?? ""
+    let sans = collect_san(mt_str)
+    let moves: Vec<str> = []
+    for tok in sans {
+        let (m, count) = resolve_san(t, p, tok)
+        if count != 1 {
+            let reason = if count == 0 { "illegal" } else { "ambiguous" }
+            let side = if p.stm == hemorook.WHITE { "white" } else { "black" }
+            fail PgnError {
+                move_no: p.full, side: side.clone(), san: tok.clone(), fen: full_fen(p), reason: reason.clone()
+            }
+        }
+        moves.push(hemorook.move_str(m))
+        hemorook.make_move(t, mut p, m)
+    }
+    Game {
+        headers: Headers {
+            event, white, black, result, fen: fen_hdr, white_elo, black_elo
+        },
+        moves
+    }
+}
+
+/// A multi-game PGN: every game that parsed, and the number of malformed games skipped.
+pub struct PgnFile {
+    pub games: Vec<Game>
+    pub skipped: u64
+}
+
+priv fn buf_has_text(b: std.bytes.Bytes) -> bool {
+    for i in 0..b.len() {
+        let c = b.view_of()[i]
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return true }
+    }
+    false
+}
+
+priv fn collect_game(t: hemorook.Tables, text: str, mut games: Vec<Game>, mut skipped: u64) {
+    let r = try { parse_pgn(t, text)? }
+    if r is .Ok(g) { games.push(g) } else { skipped += 1 }
+}
+
+/// Streaming game splitter. Feed one line at a time with `feed_line`; it returns the text of a
+/// completed game when the next game's header block begins (or from `finish` at end of file).
+/// Keeps only the current game in memory. A header-looking line inside a `{ ... }` comment is not
+/// treated as a new game.
+pub struct PgnStreamer {
+    cur: std.bytes.Bytes,
+    in_comment: bool,
+}
+
+pub fn PgnStreamer.new() -> PgnStreamer {
+    PgnStreamer { cur: std.bytes.Bytes.new(), in_comment: false }
+}
+
+/// Updates the brace-comment state across a line, matching `collect_san`'s comment rules.
+priv fn scan_comment(line: str, mut in_comment: bool) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if in_comment {
+            if c == '}' { in_comment = false }
+        } else if c == '{' {
+            in_comment = true
+        } else if c == ';' {
+            break
+        }
+        i += 1
+    }
+    in_comment
+}
+
+/// Feeds one line (without its newline). Returns the previous game's text when this line starts a
+/// new game, or `.None`. The line is still added to the new game.
+pub fn PgnStreamer.feed_line(mut s: PgnStreamer, raw: str) -> Option<str> {
+    let line = raw.trim()
+    let is_event = false
+    if !s.in_comment && line.starts_with("[") {
+        if parse_header(line) is .Some(h) {
+            if h.0 == "Event" { is_event = true }
+        }
+    }
+    s.in_comment = scan_comment(raw, mut s.in_comment)
+    if is_event && buf_has_text(s.cur) {
+        let gtext = std.bytes.to_str(s.cur.view_of()) ?? ""
+        s.cur.clear()
+        s.cur.push_str(raw)
+        s.cur.push_byte('\n')
+        return .Some(gtext)
+    }
+    s.cur.push_str(raw)
+    s.cur.push_byte('\n')
+    .None
+}
+
+/// Returns the last game's text at end of file, if it has any non-whitespace text.
+pub fn PgnStreamer.finish(mut s: PgnStreamer) -> Option<str> {
+    if buf_has_text(s.cur) {
+        let gtext = std.bytes.to_str(s.cur.view_of()) ?? ""
+        s.cur.clear()
+        .Some(gtext)
+    } else {
+        .None
+    }
+}
+
+/// Parses a PGN file that holds many games back to back. A new `[Event ...]` header after
+/// movetext starts a new game. Malformed games are skipped and counted; parsing continues.
+priv fn parse_pgn_games(t: hemorook.Tables, text: str) -> PgnFile {
+    let games: Vec<Game> = []
+    let skipped: u64 = 0
+    let cur = std.bytes.Bytes.new()
+    for raw in text.lines() {
+        let line = raw.trim()
+        let is_event = false
+        if line.starts_with("[") {
+            if parse_header(line) is .Some(h) {
+                if h.0 == "Event" { is_event = true }
+            }
+        }
+        if is_event && buf_has_text(cur) {
+            let gtext = std.bytes.to_str(cur.view_of()) ?? ""
+            collect_game(t, gtext, mut games, mut skipped)
+            cur.clear()
+        }
+        cur.push_str(raw)
+        cur.push_byte('\n')
+    }
+    if buf_has_text(cur) {
+        let gtext = std.bytes.to_str(cur.view_of()) ?? ""
+        collect_game(t, gtext, mut games, mut skipped)
+    }
+    PgnFile { games, skipped }
+}

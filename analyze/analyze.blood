@@ -1,0 +1,459 @@
+/// Game analysis: replay a parsed game, search every position at a fixed depth, report book
+/// status and evaluations from White's perspective, and label each move.
+namespace hemorook.analyze
+
+pub const LABEL_NAMES: [str; 11] = [
+    "Book", "Novelty", "Brilliant", "Great", "Best", "Miss",
+    "Excellent", "Good", "Inaccuracy", "Mistake", "Blunder"
+]
+
+pub struct MoveReport {
+    pub move_no: u64
+    pub white: bool
+    pub san: str
+    pub uci: str
+    pub in_book: bool
+    pub book_move: bool
+    pub novelty: bool
+    pub eval_before: i64
+    pub eval_after: i64
+    pub best: str
+    pub loss: f64
+    pub label: str
+}
+
+/// Converts a search score (side to move) to White's perspective.
+pub fn white_score(p: hemorook.Pos, s: i64) -> i64 {
+    if p.stm == hemorook.WHITE { s } else { 0 - s }
+}
+
+/// Formats a White-perspective score as pawns, or as mate in N (`mate +N` for White mating,
+/// `mate -N` for White being mated). A finished game prints `checkmate`.
+pub fn format_eval(s: i64) -> str {
+    if s >= hemorook.MATE_IN {
+        let n = (hemorook.MATE - s + 1) / 2
+        if n == 0 { "checkmate" } else { "mate +$n" }
+    } else if s <= 0 - hemorook.MATE_IN {
+        let n = (hemorook.MATE + s + 1) / 2
+        if n == 0 { "checkmate" } else { "mate -$n" }
+    } else {
+        let neg = s < 0
+        let a = if neg { 0 - s } else { s }
+        let whole = a / 100
+        let frac = a % 100
+        let b = std.bytes.Bytes.new()
+        if neg { b.push_byte('-') } else { b.push_byte('+') }
+        b.push_u64(whole.to_u64())
+        b.push_byte('.')
+        if frac < 10 { b.push_byte('0') }
+        b.push_u64(frac.to_u64())
+        b.to_str() ?? "+0.00"
+    }
+}
+
+/// Win probability in percent from a centipawn score for the player it belongs to.
+/// Mate for the player is 100, mate against is 0.
+pub fn win_prob(cp: i64) -> f64 {
+    if cp >= hemorook.MATE_IN { return 100.0 }
+    if cp <= 0 - hemorook.MATE_IN { return 0.0 }
+    let k: f64 = 0.00368208
+    let x = 0.0 - k * cp.to_f64()
+    50.0 + 50.0 * (2.0 / (1.0 + std.f64.exp(x)) - 1.0)
+}
+
+/// Win% lost by a move: white-perspective evals in, loss for the mover out, never below 0.
+pub fn move_loss(eval_before_white: i64, eval_after_white: i64, white_moved: bool) -> f64 {
+    let before = if white_moved { eval_before_white } else { 0 - eval_before_white }
+    let after = if white_moved { eval_after_white } else { 0 - eval_after_white }
+    let l = win_prob(before) - win_prob(after)
+    if l < 0.0 { 0.0 } else { l }
+}
+
+/// Accuracy of one move from its loss in win%.
+pub fn accuracy_score(loss: f64) -> f64 {
+    103.1668 * std.f64.exp(0.04354 * (0.0 - loss)) - 3.1669
+}
+
+/// Material value of a piece type, with the king as 0 for capture checks.
+priv fn type_value(pt: u64) -> i64 {
+    if pt == hemorook.PAWN { 100 }
+    else if pt == hemorook.KNIGHT { 300 }
+    else if pt == hemorook.BISHOP { 300 }
+    else if pt == hemorook.ROOK { 500 }
+    else if pt == hemorook.QUEEN { 900 }
+    else { 0 }
+}
+
+/// Material the mover gives up after playing m: the highest material gain a legal opponent
+/// capture can win, including a capture of the moved piece by a less valuable piece.
+priv fn sacrifice_amount(t: hemorook.Tables, before: hemorook.Pos, m: u64, after: hemorook.Pos) -> i64 {
+    let captured: i64 = if hemorook.is_capture(m) {
+        if hemorook.m_flag(m) == hemorook.F_EP { 100 }
+        else { type_value(before.at(hemorook.m_to(m)) % 6) }
+    } else { 0 }
+    let buf: [u32; 256] = [0; 256]
+    let n = hemorook.gen_moves(t, after, mut buf, 0, true, true)
+    let best_less: i64 = 0
+    let max_gain: i64 = 0
+    for j in 0..n {
+        let om = buf[j].to_u64()
+        if !hemorook.is_capture(om) { continue }
+        let to = hemorook.m_to(om)
+        let from = hemorook.m_from(om)
+        let victim: i64 = if hemorook.m_flag(om) == hemorook.F_EP {
+            100
+        } else {
+            type_value(after.at(to) % 6)
+        }
+        let attacker = type_value(after.at(from) % 6)
+        let gain = victim - attacker
+        if gain > max_gain { max_gain = gain }
+        if to == hemorook.m_to(m) && attacker < victim {
+            let amt = victim - attacker - captured
+            if amt > best_less { best_less = amt }
+        }
+    }
+    let overall = max_gain - captured
+    if overall > best_less { best_less = overall }
+    if best_less < 0 { 0 } else { best_less }
+}
+
+priv fn legal_count(t: hemorook.Tables, p: hemorook.Pos) -> u64 {
+    let buf: [u32; 256] = [0; 256]
+    hemorook.gen_moves(t, p, mut buf, 0, true, true)
+}
+
+/// Scores one position to `depth`, clearing the table first so every position is measured
+/// the same way. Returns (best UCI, score from the side to move).
+priv fn search_pos(e: hemorook.Env, mut w: hemorook.Worker, p: hemorook.Pos, keys: Vec<u64>, depth: u64)
+    -> (str, i64) needs { std.sys.Stdio, hemorook.AnalysisClock }
+{
+    if !hemorook.has_legal(e.tb, p) {
+        let s: i64 = if p.checkers != 0 { 0 - hemorook.MATE } else { 0 }
+        return ("0000", s)
+    }
+    e.stop.store(false, .Relaxed)
+    e.start.store(std.perf.now_ns(), .Relaxed)
+    w.reset()
+    e.tt.clear()
+    let g = hemorook.Game { pos: p, keys: keys.clone() }
+    hemorook.load_root(mut w, g)
+    hemorook.think(e, mut w, hemorook.Limits { soft: 0, hard: 0, depth, nodes: 0, quiet: true })
+    (hemorook.move_str(w.best), w.score)
+}
+
+/// True when every other root move loses at least `gap` win% more than the best move.
+/// Searches each resulting position at depth-1, and stops as soon as a close move is found.
+priv fn second_best_clear(e: hemorook.Env, mut w: hemorook.Worker, p: hemorook.Pos, keys: Vec<u64>,
+    played: u64, win_best: f64, depth: u64, gap: f64) -> bool needs { std.sys.Stdio, hemorook.AnalysisClock }
+{
+    let child_depth = if depth > 1 { depth - 1 } else { 1 }
+    let buf: [u32; 256] = [0; 256]
+    let n = hemorook.gen_moves(e.tb, p, mut buf, 0, true, true)
+    let others: u64 = 0
+    for j in 0..n {
+        let m2 = buf[j].to_u64()
+        if m2 == played { continue }
+        others += 1
+        let after = p
+        hemorook.make_move(e.tb, mut after, m2)
+        let child_keys: Vec<u64> = keys.clone()
+        child_keys.push(after.key)
+        let (_, sc) = search_pos(e, mut w, after, child_keys, child_depth)
+        let win_other = win_prob(0 - sc)
+        if win_best - win_other < gap { return false }
+    }
+    others > 0
+}
+
+/// Replays `ucis` from `start` and analyses each move at `depth`. Every position gets a fresh
+/// search, evaluations are from White's perspective, and labels use win% loss for the mover.
+pub fn analyze_game(e: hemorook.Env, book: hemorook.Book, start: hemorook.Pos, ucis: Vec<str>, depth: u64)
+    -> Vec<MoveReport> needs { std.sys.Stdio, hemorook.AnalysisClock }
+{
+    let pos_list: Vec<hemorook.Pos> = [start]
+    let keys: Vec<u64> = [start.key]
+    let mvs: Vec<u64> = []
+    let p = start
+    for u in ucis {
+        let m = hemorook.parse_move(e.tb, p, u)
+        if m == 0 { break }
+        mvs.push(m)
+        hemorook.make_move(e.tb, mut p, m)
+        pos_list.push(p)
+        keys.push(p.key)
+    }
+    let n = mvs.len()
+    let in_book: Vec<bool> = []
+    let is_book: Vec<bool> = []
+    let nov: u64 = n
+    for i in 0..n {
+        let found = book.lookup(e.tb, pos_list[i])
+        let ib = found.is_some()
+        let mb = false
+        if found is .Some(list) {
+            for x in list {
+                if x == ucis[i] { mb = true }
+            }
+        }
+        in_book.push(ib)
+        is_book.push(mb)
+        if nov == n && (!ib || !mb) { nov = i }
+    }
+    let scores: Vec<i64> = []
+    let bests: Vec<str> = []
+    let w = hemorook.Worker.new(0)
+    for i in 0..n + 1 {
+        let hist: Vec<u64> = []
+        for j in 0..i + 1 { hist.push(keys[j]) }
+        let (best, sc) = search_pos(e, mut w, pos_list[i], hist, depth)
+        scores.push(white_score(pos_list[i], sc))
+        bests.push(best)
+    }
+    let reports: Vec<MoveReport> = []
+    let prev_loss: f64 = 0.0
+    for i in 0..n {
+        let pi = pos_list[i]
+        let m = mvs[i]
+        let white_moved = pi.stm == hemorook.WHITE
+        let win_before = win_prob(if white_moved { scores[i] } else { 0 - scores[i] })
+        let win_after = win_prob(if white_moved { scores[i + 1] } else { 0 - scores[i + 1] })
+        let loss = move_loss(scores[i], scores[i + 1], white_moved)
+        let is_best = ucis[i] == bests[i]
+        let label = ""
+        if is_book[i] {
+            label = "Book"
+        } else {
+            let sac = sacrifice_amount(e.tb, pi, m, pos_list[i + 1])
+            let hist: Vec<u64> = []
+            for j in 0..i + 1 { hist.push(keys[j]) }
+            let sac_ok = loss < 2.0 && legal_count(e.tb, pi) > 1 && sac >= 200
+            let recapture = i > 0 && hemorook.is_capture(mvs[i - 1]) && hemorook.is_capture(m)
+                && hemorook.m_to(mvs[i - 1]) == hemorook.m_to(m)
+            let brilliant = sac_ok && (!recapture || sac >= 500)
+                && (win_before < 90.0
+                    || (is_best && second_best_clear(e, mut w, pi, hist, m, win_before, depth, 10.0)))
+            if brilliant {
+                label = "Brilliant"
+            } else {
+                let great = false
+                if is_best && win_before >= 10.0 && win_before <= 90.0 {
+                    if win_before < 35.0 && win_after >= 45.0 {
+                        great = true
+                    } else if second_best_clear(e, mut w, pi, hist, m, win_before, depth, 15.0) {
+                        great = true
+                    }
+                }
+                if great { label = "Great" }
+                else if i == nov && loss < 5.0 { label = "Novelty" }
+                else if is_best { label = "Best" }
+                else if i > 0 && prev_loss >= 15.0 && loss >= 10.0 && loss < 20.0 { label = "Miss" }
+                else if loss < 2.0 { label = "Excellent" }
+                else if loss < 5.0 { label = "Good" }
+                else if loss < 10.0 { label = "Inaccuracy" }
+                else if loss < 20.0 { label = "Mistake" }
+                else { label = "Blunder" }
+            }
+        }
+        reports.push(MoveReport {
+            move_no: pi.full,
+            white: white_moved,
+            san: hemorook.pgn.move_san(e.tb, pi, m),
+            uci: ucis[i].clone(),
+            in_book: in_book[i],
+            book_move: is_book[i],
+            novelty: i == nov,
+            eval_before: scores[i],
+            eval_after: scores[i + 1],
+            best: bests[i].clone(),
+            loss,
+            label
+        })
+        prev_loss = loss
+    }
+    reports
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    let n = s.len()
+    if n < width {
+        for _i in n..width { b.push_byte(' ') }
+    } else {
+        b.push_byte(' ')
+    }
+    b.to_str() ?? ""
+}
+
+priv fn num_pad(n: u64) -> str {
+    if n < 10 { " $n".clone() } else { "$n".clone() }
+}
+
+priv fn status_text(r: MoveReport) -> str {
+    if r.in_book {
+        if r.book_move { "book" } else { "off-book" }
+    } else {
+        "out of book"
+    }
+}
+
+priv fn label_index(s: str) -> u64 {
+    for i in 0..LABEL_NAMES.len() {
+        if s == LABEL_NAMES[i] { return i }
+    }
+    0
+}
+
+priv fn accuracy_text(sum: f64, count: u64) -> str {
+    let avg = if count == 0 { 100.0 } else { sum / count.to_f64() }
+    let clamped = if avg < 0.0 { 0.0 } else if avg > 100.0 { 100.0 } else { avg }
+    let tenths = (clamped * 10.0 + 0.5).to_u64()
+    let b = std.bytes.Bytes.new()
+    b.push_u64(tenths / 10)
+    b.push_byte('.')
+    b.push_u64(tenths % 10)
+    b.to_str() ?? "0.0"
+}
+
+/// Prints the full analysis in the CLI format, then the per-player label counts and accuracy.
+pub fn print_reports(headers: hemorook.pgn.Headers, reports: Vec<MoveReport>) needs { std.sys.Stdio } {
+    say("${headers.white} vs ${headers.black}, ${headers.result}")
+    let white_counts: [u64; 11] = [0; 11]
+    let black_counts: [u64; 11] = [0; 11]
+    let white_acc: f64 = 0.0
+    let black_acc: f64 = 0.0
+    let white_n: u64 = 0
+    let black_n: u64 = 0
+    for r in reports {
+        let prefix = if r.white {
+            "   ${num_pad(r.move_no)}. ".clone()
+        } else {
+            "${num_pad(r.move_no)}... ".clone()
+        }
+        let mut_line = prefix
+        mut_line.push(pad_right(r.san, 6))
+        mut_line.push("(")
+        mut_line.push(r.uci)
+        mut_line.push(")  ")
+        mut_line.push(pad_right(status_text(r), 12))
+        mut_line.push(pad_right(r.label, 11))
+        mut_line.push("eval ")
+        mut_line.push(format_eval(r.eval_before))
+        mut_line.push(" -> ")
+        mut_line.push(format_eval(r.eval_after))
+        mut_line.push("  best ")
+        mut_line.push(r.best)
+        if r.novelty { mut_line.push("  [novelty]") }
+        say(mut_line)
+        let idx = label_index(r.label)
+        if r.white {
+            white_counts[idx] += 1
+            if r.label != "Book" {
+                white_acc += accuracy_score(r.loss)
+                white_n += 1
+            }
+        } else {
+            black_counts[idx] += 1
+            if r.label != "Book" {
+                black_acc += accuracy_score(r.loss)
+                black_n += 1
+            }
+        }
+    }
+    say("Summary:")
+    let lw = "White:"
+    for i in 0..LABEL_NAMES.len() { lw.push(" ${LABEL_NAMES[i]} ${white_counts[i]}") }
+    say(lw)
+    let lb = "Black:"
+    for i in 0..LABEL_NAMES.len() { lb.push(" ${LABEL_NAMES[i]} ${black_counts[i]}") }
+    say(lb)
+    say("Accuracy: White ${accuracy_text(white_acc, white_n)}%, Black ${accuracy_text(black_acc, black_n)}%")
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$s\n") ?? ()
+}
+
+/// `analyze <file.pgn> [--depth N] [--book FILE.book]`
+pub fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, hemorook.AnalysisClock } {
+    let path = ""
+    let book_path = ""
+    let depth: u64 = 12
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "analyze" { i += 1; continue }
+        if a == "--depth" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("analyze: --depth needs a number")
+                return
+            }
+            depth = std.num.parse_u64(args[i + 1]) ?? 12
+            i += 2
+            continue
+        }
+        if a.starts_with("--depth=") {
+            depth = std.num.parse_u64(a[8..]) ?? 12
+            i += 1
+            continue
+        }
+        if a == "--book" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("analyze: --book needs a path")
+                return
+            }
+            book_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a.starts_with("--book=") {
+            book_path = a[7..].clone()
+            i += 1
+            continue
+        }
+        if path.is_empty() { path = a.clone() }
+        i += 1
+    }
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("usage: novelty analyze <file.pgn> [--depth N] [--book FILE.book]")
+        return
+    }
+    if depth == 0 { depth = 1 }
+    let there = std.sys.Fs.exists(path) ?? false
+    if !there {
+        std.sys.Stdio.eprintln("analyze: cannot read $path")
+        return
+    }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let e = hemorook.Env.new(16, 1) catch {
+        hemorook.BadNet {} => {
+            std.sys.Stdio.eprintln("analyze: embedded network is damaged")
+            return
+        }
+    }
+    let game = hemorook.pgn.parse_pgn(e.tb, text) catch {
+        hemorook.pgn.PgnError { move_no, side, san, fen, reason } => {
+            let err = hemorook.pgn.PgnError {
+                move_no, side: side.clone(), san: san.clone(), fen: fen.clone(), reason: reason.clone()
+            }
+            std.sys.Stdio.eprintln("error: ${err.message()}")
+            if move_no != 0 { std.sys.Stdio.eprintln("position: $fen") }
+            return
+        }
+    }
+    let start_fen = if game.headers.fen is .Some(f) { f.clone() } else { hemorook.START_FEN.clone() }
+    let start = hemorook.parse_fen(e.tb, start_fen) catch {
+        hemorook.BadFen {} => {
+            std.sys.Stdio.eprintln("error: bad FEN: $start_fen")
+            return
+        }
+    }
+    let book = if book_path.is_empty() {
+        hemorook.Book.embedded(e.tb, 1)
+    } else {
+        hemorook.Book.load(e.tb, book_path, 1)
+    }
+    let reports = analyze_game(e, book, start, game.moves, depth)
+    print_reports(game.headers, reports)
+}

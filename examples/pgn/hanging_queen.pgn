@@ -1,0 +1,10 @@
+[Event "Hanging queen"]
+[Site "?"]
+[Date "2027.01.01"]
+[Round "1"]
+[White "White"]
+[Black "Black"]
+[Result "*"]
+[FEN "2q4k/b5pp/8/8/8/4Q3/8/K1N3R1 w - - 0 1"]
+
+1. Qh6 Bxg1 *

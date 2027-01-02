@@ -1,0 +1,10 @@
+[Event "Sacrifice while already winning"]
+[Site "?"]
+[Date "2027.01.01"]
+[Round "1"]
+[White "White"]
+[Black "Black"]
+[Result "1-0"]
+[FEN "rn3rk1/pbppq1pp/1p2pb2/4N2Q/3PN3/3B4/PPP2PPP/RQ2K2R w KQ - 3 10"]
+
+10. Ng4 Bg5 11. Ne5 Bf6 12. Qxh7+ Kxh7 13. Nxf6+ Kh6 14. Neg4+ Kg5 15. f4+ Kh4 16. g3+ Kh3 17. Bf1+ Bg2 18. Nf2#

@@ -1,0 +1,121 @@
+namespace hemorook.analyze
+
+test "formats White-perspective scores and mate distances" {
+    assert format_eval(32) == "+0.32"
+    assert format_eval(-150) == "-1.50"
+    assert format_eval(0) == "+0.00"
+    assert format_eval(hemorook.MATE - 1) == "mate +1"
+    assert format_eval(hemorook.MATE - 3) == "mate +2"
+    assert format_eval(0 - (hemorook.MATE - 1)) == "mate -1"
+    assert format_eval(0 - hemorook.MATE) == "checkmate"
+    assert format_eval(hemorook.MATE) == "checkmate"
+}
+
+test "win probability values" {
+    assert win_prob(0) == 50.0
+    let w100 = win_prob(100)
+    assert w100 > 58.9 && w100 < 59.3
+    let w1000 = win_prob(1000)
+    assert w1000 > 97.4 && w1000 < 97.7
+    assert win_prob(hemorook.MATE - 1) == 100.0
+    assert win_prob(0 - (hemorook.MATE - 1)) == 0.0
+}
+
+test "black move worsening black position gives positive loss" {
+    let l = move_loss(50, 90, false)
+    assert l > 0.0
+    let lw = move_loss(50, 10, true)
+    assert lw > 0.0
+    let good = move_loss(50, 90, true)
+    assert good == 0.0
+}
+
+test "analysis marks the first off-book move as the novelty" {
+    provide { std.sys.Stdio.Null, hemorook.AnalysisClock.System } {
+        let e = hemorook.Env.new(4, 1) catch { hemorook.BadNet {} => { assert false; return } }
+        let book = hemorook.Book.embedded(e.tb, 1)
+        let text = "[Event \"Novelty\"]\n[White \"Novelty\"]\n[Black \"Hemorook\"]\n[Result \"*\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6 4. O-O *\n"
+        let g = hemorook.pgn.parse_pgn(e.tb, text) catch { hemorook.pgn.PgnError { .. } => { assert false; return } }
+        let start = hemorook.parse_fen(e.tb, hemorook.START_FEN) catch { hemorook.BadFen {} => { assert false; return } }
+        let rs = analyze_game(e, book, start, g.moves, 1)
+        assert rs.len() == 7
+        assert rs[4].in_book && rs[4].book_move && !rs[4].novelty
+        assert rs[5].in_book && !rs[5].book_move && rs[5].novelty
+        assert rs[5].uci == "g8f6"
+        assert rs[5].san == "Nf6"
+        assert !rs[6].in_book && !rs[6].novelty
+        let novs: u64 = 0
+        for r in rs { if r.novelty { novs += 1 } }
+        assert novs == 1
+    }
+}
+
+test "labels blunder, great and missed reply" {
+    provide { std.sys.Stdio.Null, hemorook.AnalysisClock.System } {
+        let e = hemorook.Env.new(4, 1) catch { hemorook.BadNet {} => { assert false; return } }
+        let book = hemorook.Book.embedded(e.tb, 1)
+        let text = "[Event \"Fool's Mate\"]\n[White \"W\"]\n[Black \"B\"]\n[Result \"0-1\"]\n\n1. f3 e5 2. g4 Qh4# 0-1\n"
+        let g = hemorook.pgn.parse_pgn(e.tb, text) catch { hemorook.pgn.PgnError { .. } => { assert false; return } }
+        let start = hemorook.parse_fen(e.tb, hemorook.START_FEN) catch { hemorook.BadFen {} => { assert false; return } }
+        let rs = analyze_game(e, book, start, g.moves, 4)
+        assert rs[2].label == "Blunder"
+        assert rs[3].label == "Best" || rs[3].label == "Great"
+        let text2 = "[Event \"Hanging queen\"]\n[White \"W\"]\n[Black \"B\"]\n[Result \"*\"]\n[FEN \"2q4k/b5pp/8/8/8/4Q3/8/K1N3R1 w - - 0 1\"]\n\n1. Qh6 Bxg1 *\n"
+        let g2 = hemorook.pgn.parse_pgn(e.tb, text2) catch { hemorook.pgn.PgnError { .. } => { assert false; return } }
+        let start2 = hemorook.parse_fen(e.tb, "2q4k/b5pp/8/8/8/4Q3/8/K1N3R1 w - - 0 1") catch { hemorook.BadFen {} => { assert false; return } }
+        let rs2 = analyze_game(e, book, start2, g2.moves, 12)
+        assert rs2[0].label == "Blunder"
+        assert rs2[1].label == "Miss"
+    }
+}
+
+test "queen sacrifice stays brilliant and later moves are not great at higher depth" {
+    provide { std.sys.Stdio.Null, hemorook.AnalysisClock.System } {
+        let e = hemorook.Env.new(4, 1) catch { hemorook.BadNet {} => { assert false; return } }
+        let book = hemorook.Book.embedded(e.tb, 1)
+        let fen = "rn3rk1/pbppq1pp/1p2pb2/4N2Q/3PN3/3B4/PPP2PPP/R3K2R w KQ - 7 12"
+        let text = "[Event \"Queen sacrifice mate\"]\n[White \"Edward Lasker\"]\n[Black \"George Alan Thomas\"]\n[Result \"1-0\"]\n[FEN \"rn3rk1/pbppq1pp/1p2pb2/4N2Q/3PN3/3B4/PPP2PPP/R3K2R w KQ - 7 12\"]\n\n12. Qxh7+ Kxh7 13. Nxf6+ Kh6 14. Neg4+ Kg5 15. f4+ Kh4 16. g3+ Kh3 17. Bf1+ Bg2 18. Nf2#\n"
+        let g = hemorook.pgn.parse_pgn(e.tb, text) catch { hemorook.pgn.PgnError { .. } => { assert false; return } }
+        let start = hemorook.parse_fen(e.tb, fen) catch { hemorook.BadFen {} => { assert false; return } }
+        let rs = analyze_game(e, book, start, g.moves, 16)
+        assert rs[0].san == "Qxh7+"
+        assert rs[0].label == "Brilliant"
+        assert rs[0].novelty
+        assert rs[0].best == "h5h7"
+        assert rs[3].san == "Kh6"
+        assert rs[3].label == "Best"
+        assert rs[4].san == "Neg4+"
+        assert rs[4].label == "Best"
+        let novel: u64 = 0
+        let brill: u64 = 0
+        for r in rs {
+            if r.label == "Novelty" { novel += 1 }
+            if r.label == "Brilliant" { brill += 1 }
+        }
+        assert novel == 0
+        assert brill == 1
+        let fen2 = "rn3rk1/pbppq1pp/1p2pb2/4N2Q/3PN3/3B4/PPP2PPP/RQ2K2R w KQ - 3 10"
+        let text2 = "[Event \"Sacrifice while already winning\"]\n[White \"White\"]\n[Black \"Black\"]\n[Result \"1-0\"]\n[FEN \"rn3rk1/pbppq1pp/1p2pb2/4N2Q/3PN3/3B4/PPP2PPP/RQ2K2R w KQ - 3 10\"]\n\n10. Ng4 Bg5 11. Ne5 Bf6 12. Qxh7+ Kxh7 13. Nxf6+ Kh6 14. Neg4+ Kg5 15. f4+ Kh4 16. g3+ Kh3 17. Bf1+ Bg2 18. Nf2#\n"
+        let g2 = hemorook.pgn.parse_pgn(e.tb, text2) catch { hemorook.pgn.PgnError { .. } => { assert false; return } }
+        let start2 = hemorook.parse_fen(e.tb, fen2) catch { hemorook.BadFen {} => { assert false; return } }
+        let rs2 = analyze_game(e, book, start2, g2.moves, 12)
+        for r in rs2 { assert r.label != "Brilliant" }
+    }
+}
+
+test "analysis reports mate in N from White's perspective" {
+    provide { std.sys.Stdio.Null, hemorook.AnalysisClock.System } {
+        let e = hemorook.Env.new(4, 1) catch { hemorook.BadNet {} => { assert false; return } }
+        let book = hemorook.Book.embedded(e.tb, 1)
+        let text = "[Event \"Fool's Mate\"]\n[White \"W\"]\n[Black \"B\"]\n[Result \"0-1\"]\n\n1. f3 e5 2. g4 Qh4# 0-1\n"
+        let g = hemorook.pgn.parse_pgn(e.tb, text) catch { hemorook.pgn.PgnError { .. } => { assert false; return } }
+        let start = hemorook.parse_fen(e.tb, hemorook.START_FEN) catch { hemorook.BadFen {} => { assert false; return } }
+        let rs = analyze_game(e, book, start, g.moves, 1)
+        assert rs.len() == 4
+        assert rs[3].san == "Qh4#"
+        assert rs[3].eval_before <= 0 - hemorook.MATE_IN
+        assert rs[3].eval_after <= 0 - hemorook.MATE_IN
+        assert format_eval(rs[3].eval_before) == "mate -1"
+        assert format_eval(rs[3].eval_after) == "checkmate"
+    }
+}

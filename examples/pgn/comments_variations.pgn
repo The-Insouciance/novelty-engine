@@ -1,0 +1,10 @@
+[Event "Comments and variations"]
+[Site "?"]
+[Date "2027.01.01"]
+[Round "1"]
+[White "White"]
+[Black "Black"]
+[Result "1-0"]
+
+1. e4 {King's pawn} e5 ; open game
+2. Nf3 $1 Nc6 3. Bb5 (3. Bc4 Bc5 (3... Nf6 4. d3) 4. c3) 3... a6 4. Ba4 Nf6 5. O-O Be7 1-0
