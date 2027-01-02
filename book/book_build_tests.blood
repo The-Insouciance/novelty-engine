@@ -1,0 +1,125 @@
+namespace hemorook.bookbuild
+
+test "move weight prefers popular and winning moves" {
+    let high = move_weight(60, 0, 40)
+    let low = move_weight(40, 0, 60)
+    let rare = move_weight(3, 0, 0)
+    assert high == 110
+    assert low == 90
+    assert rare == 5
+    assert high > low
+    assert low > rare
+}
+
+test "build is deterministic and puts the Berlin Defense in the book" {
+    let t = hemorook.Tables.new()
+    let text = "[Event \"Ruy\"]\n[White \"A\"]\n[Black \"B\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 1-0\n\n[Event \"Berlin\"]\n[White \"C\"]\n[Black \"D\"]\n[Result \"0-1\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 Nf6 4. O-O Nxe4 0-1\n\n[Event \"Bad\"]\n[White \"X\"]\n[Black \"Y\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Qxd5 1-0\n"
+    let opts = BuildOptions { max_ply: 24, min_games: 1, min_elo: 0 }
+    let a = build_book(t, text, opts)
+    let b = build_book(t, text, opts)
+    assert a.text == b.text
+    assert a.games_read == 3
+    assert a.skipped == 1
+    assert a.elo_filtered == 0
+    assert a.total_moves > 0
+    assert a.entries.len() > 0
+    let book = hemorook.Book.parse(t, a.text, 1)
+    let p = hemorook.parse_fen(t, hemorook.START_FEN) ?? hemorook.Pos.empty()
+    for ms in "e2e4 e7e5 g1f3 b8c6 f1b5".split(" ") {
+        let m = hemorook.parse_move(t, p, ms)
+        assert m != 0
+        hemorook.make_move(t, mut p, m)
+    }
+    let found = book.lookup(t, p)
+    assert found is .Some
+    let has_berlin = false
+    if found is .Some(ms) {
+        for x in ms { if x == "g8f6" { has_berlin = true } }
+    }
+    assert has_berlin
+    // With min-games 2 the Berlin move (played once) is dropped.
+    let opts2 = BuildOptions { max_ply: 24, min_games: 2, min_elo: 0 }
+    let c = build_book(t, text, opts2)
+    let book2 = hemorook.Book.parse(t, c.text, 1)
+    let found2 = book2.lookup(t, p)
+    let has_berlin2 = false
+    if found2 is .Some(ms) {
+        for x in ms { if x == "g8f6" { has_berlin2 = true } }
+    }
+    assert !has_berlin2
+}
+
+test "chunked streaming matches in-memory build at every byte boundary" {
+    let t = hemorook.Tables.new()
+    // CRLF endings, a header-like comment, a malformed game, a headers-only game, and a final
+    // game with no trailing newline.
+    let text = "[Event \"One\"]\r\n[White \"A\"]\r\n[Black \"B\"]\r\n[Result \"1-0\"]\r\n\r\n1. e4 { see [Event \"fake\"] } e5 2. Nf3 Nc6 3. Bb5 1-0\r\n\r\n[Event \"Bad\"]\r\n[White \"X\"]\r\n[Black \"Y\"]\r\n[Result \"1-0\"]\r\n\r\n1. e4 e5 2. Qxd5 1-0\r\n\r\n[Event \"Headers only\"]\r\n[White \"H\"]\r\n[Black \"I\"]\r\n[Result \"*\"]\r\n\r\n[Event \"Two\"]\r\n[White \"C\"]\r\n[Black \"D\"]\r\n[Result \"0-1\"]\r\n\r\n1. f3 e5 2. g4 Qh4# 0-1"
+    let opts = BuildOptions { max_ply: 24, min_games: 1, min_elo: 0 }
+    let whole = build_book(t, text, opts)
+    let chunks: Vec<str> = []
+    for i in 0..text.len() {
+        chunks.push(text[i..i + 1].clone())
+    }
+    let chunked = build_book_chunks(t, chunks, opts)?
+    assert chunked.text == whole.text
+    assert chunked.games_read == whole.games_read
+    assert chunked.skipped == whole.skipped
+    assert chunked.elo_filtered == whole.elo_filtered
+    assert chunked.total_moves == whole.total_moves
+    assert chunked.games_read == 4
+    assert chunked.skipped == 1
+}
+
+test "empty file and headers-only file stream cleanly" {
+    let t = hemorook.Tables.new()
+    let opts = BuildOptions { max_ply: 24, min_games: 1, min_elo: 0 }
+    let empty = build_book_chunks(t, [], opts)?
+    assert empty.text == ""
+    assert empty.games_read == 0
+    assert empty.skipped == 0
+    let headers = "[Event \"Only\"]\n[White \"A\"]\n[Black \"B\"]\n[Result \"*\"]\n"
+    let hwhole = build_book(t, headers, opts)
+    let hstream = build_book_chunks(t, [headers], opts)?
+    assert hstream.text == hwhole.text
+    assert hstream.games_read == 1
+    assert hstream.total_moves == 0
+}
+
+test "streaming file build reads games from disk and matches build_book" {
+    let t = hemorook.Tables.new()
+    let text = "[Event \"One\"]\n[White \"A\"]\n[Black \"B\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 1-0\n\n[Event \"Bad\"]\n[White \"X\"]\n[Black \"Y\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Qxd5 1-0\n\n[Event \"Two\"]\n[White \"C\"]\n[Black \"D\"]\n[Result \"0-1\"]\n\n1. f3 e5 2. g4 Qh4# 0-1\n"
+    let opts = BuildOptions { max_ply: 24, min_games: 1, min_elo: 0 }
+    let expected = build_book(t, text, opts)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/games.pgn", std.bytes.of_str(text))?
+        let got = build_book_file(t, "/games.pgn", opts)?
+        assert got.text == expected.text
+        assert got.games_read == expected.games_read
+        assert got.skipped == expected.skipped
+        assert got.elo_filtered == expected.elo_filtered
+        assert got.total_moves == expected.total_moves
+        assert got.games_read == 3
+        assert got.skipped == 1
+    }
+}
+
+test "moves below 35 percent with 10 or more games are dropped" {
+    let t = hemorook.Tables.new()
+    // Six copies of a White loss to 1. f3? Use a legal short game repeated ten times.
+    let one = "[Event \"Loss\"]\n[White \"A\"]\n[Black \"B\"]\n[Result \"0-1\"]\n\n1. f3 e5 2. g4 Qh4# 0-1\n\n"
+    let text = "${one}${one}${one}${one}${one}${one}${one}${one}${one}${one}"
+    let opts = BuildOptions { max_ply: 24, min_games: 1, min_elo: 0 }
+    let r = build_book(t, text, opts)
+    assert r.games_read == 10
+    let start_key = (hemorook.parse_fen(t, hemorook.START_FEN) ?? hemorook.Pos.empty()).key
+    let seen_root = false
+    for e in r.entries {
+        if e.key == start_key {
+            seen_root = true
+            // 1. f3 loses every game, so the move is dropped.
+            assert e.moves.len() == 0
+        }
+    }
+    // The root entry has no surviving moves and is not in the book.
+    assert !seen_root
+}

@@ -1,0 +1,430 @@
+/// Opening book builder from real PGN games. The output text uses the same line format
+/// `Book.parse` reads: `fen | uci:weight uci:weight ...`.
+namespace hemorook.bookbuild
+
+@derive(Copy)
+pub struct BuildOptions {
+    pub max_ply: u64 = 24
+    pub min_games: u64 = 3
+    pub min_elo: u64 = 0
+}
+
+pub struct BuildMove {
+    pub uci: str
+    pub wins: u64
+    pub draws: u64
+    pub losses: u64
+}
+
+pub struct BuildEntry {
+    pub key: u64
+    pub fen: str
+    pub ply: u64
+    pub moves: Vec<BuildMove>
+}
+
+pub struct OutputMove {
+    pub uci: str
+    pub games: u64
+    pub weight: u64
+}
+
+pub struct OutputEntry {
+    pub key: u64
+    pub fen: str
+    pub ply: u64
+    pub moves: Vec<OutputMove>
+}
+
+pub struct TopMove {
+    pub uci: str
+    pub games: u64
+    pub weight: u64
+}
+
+pub struct BuildResult {
+    pub entries: Vec<OutputEntry>
+    pub text: str
+    pub games_read: u64
+    pub skipped: u64
+    pub elo_filtered: u64
+    pub total_moves: u64
+    pub deepest_ply: u64
+    pub ply0: u64
+    pub ply10: u64
+    pub ply20: u64
+    pub top_start: Vec<TopMove>
+}
+
+/// Score rate of a move: (wins + 0.5 * draws) / games.
+pub fn score_rate(wins: u64, draws: u64, losses: u64) -> f64 {
+    let gp = wins + draws + losses
+    if gp == 0 { return 0.0 }
+    (wins.to_f64() + 0.5 * draws.to_f64()) / gp.to_f64()
+}
+
+/// weight = games * (0.5 + score_rate), rounded to an integer, minimum 1.
+pub fn move_weight(wins: u64, draws: u64, losses: u64) -> u64 {
+    let gp = wins + draws + losses
+    if gp == 0 { return 1 }
+    let sr = score_rate(wins, draws, losses)
+    let raw = gp.to_f64() * (0.5 + sr)
+    let rounded = (raw + 0.5).to_u64()
+    if rounded < 1 { 1 } else { rounded }
+}
+
+/// 0 win, 1 draw, 2 loss, from the mover's side.
+priv fn outcome(res: str, white_moved: bool) -> u64 {
+    if res == "1/2-1/2" || res == "*" { return 1 }
+    if res == "1-0" {
+        if white_moved { 0 } else { 2 }
+    } else if res == "0-1" {
+        if white_moved { 2 } else { 0 }
+    } else {
+        1
+    }
+}
+
+priv fn elo_below(h: Option<str>, min_elo: u64) -> bool {
+    if min_elo == 0 { return false }
+    if h is .Some(s) {
+        let v = std.num.parse_u64(s.trim()) ?? min_elo
+        return v < min_elo
+    }
+    false
+}
+
+/// Accumulated position statistics. This is the only state kept across games.
+priv struct BookState {
+    entries: Vec<BuildEntry>,
+    index: Map<u64, u64>,
+    games_read: u64,
+    skipped: u64,
+    elo_filtered: u64,
+}
+
+priv fn BookState.new() -> BookState {
+    BookState {
+        entries: [],
+        index: Map.new(),
+        games_read: 0,
+        skipped: 0,
+        elo_filtered: 0,
+    }
+}
+
+/// Applies the Elo filter, replays up to `max_ply` and updates the statistics for one game.
+priv fn BookState.add_game(mut s: BookState, t: hemorook.Tables, g: hemorook.pgn.Game, opts: BuildOptions) {
+    if elo_below(g.headers.white_elo, opts.min_elo)
+        || elo_below(g.headers.black_elo, opts.min_elo)
+    {
+        s.elo_filtered += 1
+        return
+    }
+    let start_fen = if g.headers.fen is .Some(f) { f.clone() } else { hemorook.START_FEN.clone() }
+    let p = hemorook.parse_fen(t, start_fen) ?? hemorook.Pos.empty()
+    let res = g.headers.result.clone()
+    let n = g.moves.len()
+    for i in 0..n {
+        if i >= opts.max_ply { break }
+        let white_moved = p.stm == hemorook.WHITE
+        let oc = outcome(res, white_moved)
+        let uci = g.moves[i].clone()
+        let idx: u64 = 0
+        if s.index.lookup(p.key) is .Some(v) {
+            idx = v
+        } else {
+            idx = s.entries.len()
+            s.entries.push(BuildEntry { key: p.key, fen: hemorook.pos_fen(p), ply: i, moves: [] })
+            s.index.insert(p.key, idx)
+        }
+        let found = s.entries[idx].moves.len()
+        for j in 0..s.entries[idx].moves.len() {
+            if s.entries[idx].moves[j].uci == uci {
+                found = j
+                break
+            }
+        }
+        if found < s.entries[idx].moves.len() {
+            if oc == 0 { s.entries[idx].moves[found].wins += 1 }
+            else if oc == 1 { s.entries[idx].moves[found].draws += 1 }
+            else { s.entries[idx].moves[found].losses += 1 }
+        } else {
+            let w: u64 = if oc == 0 { 1 } else { 0 }
+            let d: u64 = if oc == 1 { 1 } else { 0 }
+            let l: u64 = if oc == 2 { 1 } else { 0 }
+            s.entries[idx].moves.push(BuildMove { uci: uci.clone(), wins: w, draws: d, losses: l })
+        }
+        let m = hemorook.parse_move(t, p, uci)
+        if m == 0 { break }
+        hemorook.make_move(t, mut p, m)
+    }
+}
+
+/// Turns the accumulated statistics into the book text and summary.
+priv fn BookState.finish(s: BookState, t: hemorook.Tables, opts: BuildOptions) -> BuildResult {
+    let out_entries: Vec<OutputEntry> = []
+    let total_moves: u64 = 0
+    let deepest: u64 = 0
+    let ply0: u64 = 0
+    let ply10: u64 = 0
+    let ply20: u64 = 0
+    for e in s.entries {
+        let om: Vec<OutputMove> = []
+        for bm in e.moves {
+            let gp = bm.wins + bm.draws + bm.losses
+            if gp < opts.min_games { continue }
+            // Drop popular moves that score below 35% (exact integer compare).
+            if gp >= 10 && (bm.wins * 2 + bm.draws) * 100 < gp * 70 { continue }
+            let w = move_weight(bm.wins, bm.draws, bm.losses)
+            om.push(OutputMove { uci: bm.uci.clone(), games: gp, weight: w })
+        }
+        if om.len() == 0 { continue }
+        om.sort_by { a, b => a.uci.cmp(b.uci) }
+        total_moves += om.len()
+        if e.ply > deepest { deepest = e.ply }
+        if e.ply == 0 { ply0 += 1 }
+        else if e.ply == 10 { ply10 += 1 }
+        else if e.ply == 20 { ply20 += 1 }
+        out_entries.push(OutputEntry { key: e.key, fen: e.fen.clone(), ply: e.ply, moves: move om })
+    }
+    out_entries.sort_by { a, b => a.key.cmp(b.key) }
+    let out_text = ""
+    for i in 0..out_entries.len() {
+        if i > 0 { out_text.push("\n") }
+        out_text.push(out_entries[i].fen.clone())
+        out_text.push(" |")
+        for j in 0..out_entries[i].moves.len() {
+            out_text.push(" ")
+            out_text.push(out_entries[i].moves[j].uci.clone())
+            out_text.push(":")
+            out_text.push("${out_entries[i].moves[j].weight}")
+        }
+    }
+    let root = hemorook.parse_fen(t, hemorook.START_FEN) ?? hemorook.Pos.empty()
+    let all_top: Vec<TopMove> = []
+    for e in out_entries {
+        if e.key == root.key {
+            for m in e.moves {
+                all_top.push(TopMove { uci: m.uci.clone(), games: m.games, weight: m.weight })
+            }
+        }
+    }
+    all_top.sort_by { a, b =>
+        match b.games.cmp(a.games) {
+            .Equal => a.uci.cmp(b.uci),
+            o => o,
+        }
+    }
+    let top_start: Vec<TopMove> = []
+    for i in 0..all_top.len() {
+        if i >= 5 { break }
+        top_start.push(TopMove {
+            uci: all_top[i].uci.clone(), games: all_top[i].games, weight: all_top[i].weight
+        })
+    }
+    BuildResult {
+        entries: move out_entries, text: out_text, games_read: s.games_read, skipped: s.skipped,
+        elo_filtered: s.elo_filtered, total_moves, deepest_ply: deepest, ply0, ply10, ply20, top_start
+    }
+}
+
+/// Splits accumulated bytes into complete lines, feeds them to the game splitter and parses one
+/// completed game at a time. Bytes left after the last newline stay in `pending` for the next call.
+priv struct StreamState {
+    stream: hemorook.pgn.PgnStreamer,
+    pending: std.bytes.Bytes,
+}
+
+priv fn StreamState.new() -> StreamState {
+    StreamState {
+        stream: hemorook.pgn.PgnStreamer.new(),
+        pending: std.bytes.Bytes.with_capacity(65_536 + 4_096),
+    }
+}
+
+priv fn line_str(b: std.bytes.Bytes, from: u64, to: u64) -> str fails { std.Malformed } {
+    std.bytes.to_str(b.view_of()[from..to])?
+}
+
+priv fn process_game(t: hemorook.Tables, mut book: BookState, gtext: str, opts: BuildOptions) {
+    book.games_read += 1
+    let r = try { hemorook.pgn.parse_pgn(t, gtext)? }
+    if r is .Ok(g) {
+        book.add_game(t, g, opts)
+    } else {
+        book.skipped += 1
+    }
+}
+
+priv fn StreamState.feed_bytes(mut ss: StreamState, t: hemorook.Tables, mut book: BookState,
+    bytes: [u8], opts: BuildOptions) fails { std.Malformed }
+{
+    ss.pending.push_bytes(bytes)
+    let len = ss.pending.len()
+    let pos: u64 = 0
+    while pos < len {
+        let nl = std.bytes.find_byte(ss.pending, pos, len, '\n')
+        if nl == len { break }
+        let raw = line_str(ss.pending, pos, nl)?
+        if ss.stream.feed_line(raw) is .Some(gtext) {
+            process_game(t, mut book, gtext, opts)
+        }
+        pos = nl + 1
+    }
+    if pos > 0 { ss.pending.consume(pos) }
+}
+
+priv fn StreamState.finish(mut ss: StreamState, t: hemorook.Tables, mut book: BookState,
+    opts: BuildOptions) fails { std.Malformed }
+{
+    if ss.pending.len() > 0 {
+        let raw = line_str(ss.pending, 0, ss.pending.len())?
+        ss.pending.clear()
+        if ss.stream.feed_line(raw) is .Some(gtext) {
+            process_game(t, mut book, gtext, opts)
+        }
+    }
+    if ss.stream.finish() is .Some(gtext) {
+        process_game(t, mut book, gtext, opts)
+    }
+}
+
+/// Builds the book from a sequence of text chunks, using the same streaming path as the file
+/// reader. Used by tests to force chunk boundaries at every position.
+priv fn build_book_chunks(t: hemorook.Tables, chunks: Vec<str>, opts: BuildOptions) -> BuildResult
+    fails { std.Malformed }
+{
+    let book = BookState.new()
+    let ss = StreamState.new()
+    for c in chunks {
+        ss.feed_bytes(t, mut book, std.bytes.of_str(c), opts)?
+    }
+    ss.finish(t, mut book, opts)?
+    book.finish(t, opts)
+}
+
+/// Builds the book from every game in `text` that parses and passes the Elo filter.
+priv fn build_book(t: hemorook.Tables, text: str, opts: BuildOptions) -> BuildResult {
+    let r = try { build_book_chunks(t, [text.clone()], opts)? }
+    if r is .Ok(res) { return res }
+    let empty = BookState.new()
+    empty.finish(t, opts)
+}
+
+/// Reads `path` in 64KB chunks and builds the book one game at a time. Memory is bounded by one
+/// game plus the unique position statistics map, not by the number of games in the file.
+pub fn build_book_file(t: hemorook.Tables, path: str, opts: BuildOptions)
+    -> BuildResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let book = BookState.new()
+    let ss = StreamState.new()
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    while true {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(fd, mut chunk)?
+        if n == 0 { break }
+        ss.feed_bytes(t, mut book, chunk.view_of(), opts)?
+    }
+    ss.finish(t, mut book, opts)?
+    book.finish(t, opts)
+}
+
+pub fn format_stats(r: BuildResult) -> str {
+    let out = ""
+    out.push("Games read: ${r.games_read}\n")
+    out.push("Games skipped (malformed): ${r.skipped}\n")
+    out.push("Games filtered by Elo: ${r.elo_filtered}\n")
+    out.push("Unique positions: ${r.entries.len()}\n")
+    out.push("Total moves: ${r.total_moves}\n")
+    out.push("Deepest ply reached: ${r.deepest_ply}\n")
+    out.push("Positions at ply 0: ${r.ply0}\n")
+    out.push("Positions at ply 10: ${r.ply10}\n")
+    out.push("Positions at ply 20: ${r.ply20}\n")
+    out.push("Top moves from start position:\n")
+    if r.top_start.len() == 0 { out.push("  (none)\n") }
+    for i in 0..r.top_start.len() {
+        out.push("  ${r.top_start[i].uci}: games ${r.top_start[i].games} weight ${r.top_start[i].weight}\n")
+    }
+    out
+}
+
+/// `novelty book build <input.pgn> -o <output.book> [--max-ply N] [--min-games N] [--min-elo N]`
+pub fn run(args: Vec<str>) needs { std.sys.Stdio, std.sys.Fs } {
+    let input = ""
+    let output = ""
+    let opts = BuildOptions { max_ply: 24, min_games: 3, min_elo: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "novelty" || a == "book" || a == "build" { i += 1; continue }
+        if a == "-o" || a == "--output" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("book build: -o needs a path")
+                return
+            }
+            output = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--max-ply" || a == "--min-games" || a == "--min-elo" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("book build: $a needs a number")
+                return
+            }
+            let v = std.num.parse_u64(args[i + 1]) ?? 0
+            if a == "--max-ply" { opts.max_ply = v }
+            else if a == "--min-games" { opts.min_games = v }
+            else { opts.min_elo = v }
+            i += 2
+            continue
+        }
+        if a.starts_with("--max-ply=") {
+            opts.max_ply = std.num.parse_u64(a[10..]) ?? 24
+            i += 1
+            continue
+        }
+        if a.starts_with("--min-games=") {
+            opts.min_games = std.num.parse_u64(a[12..]) ?? 3
+            i += 1
+            continue
+        }
+        if a.starts_with("--min-elo=") {
+            opts.min_elo = std.num.parse_u64(a[10..]) ?? 0
+            i += 1
+            continue
+        }
+        if input.is_empty() { input = a.clone() }
+        i += 1
+    }
+    if input.is_empty() {
+        std.sys.Stdio.eprintln("usage: novelty book build <input.pgn> -o <output.book> [--max-ply N] [--min-games N] [--min-elo N]")
+        return
+    }
+    if output.is_empty() {
+        std.sys.Stdio.eprintln("book build: -o <output.book> is required")
+        return
+    }
+    let t = hemorook.Tables.new()
+    let r = build_book_file(t, input, opts) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("book build: cannot read $input")
+            return
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("book build: $input is not valid UTF-8")
+            return
+        }
+    }
+    let bytes = std.bytes.of_str(r.text)
+    std.sys.Fs.write(output, bytes) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("book build: cannot write $output")
+            return
+        }
+    }
+    let stats = format_stats(r)
+    std.sys.Stdio.write_out(stats) ?? ()
+}
